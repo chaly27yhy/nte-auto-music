@@ -21,6 +21,15 @@ def score_choices(here, recent, bundled, extensions=(".txt", ".mid", ".midi")):
     return items
 
 
+def initial_score(here, items, sample):
+    """首次打开时优先选内置示例，保留历史列表顺序和实际路径写法。"""
+    target = os.path.normcase(os.path.abspath(os.path.join(here, sample)))
+    for item in items:
+        if os.path.normcase(os.path.abspath(os.path.join(here, item))) == target:
+            return item
+    return items[0] if items else ""
+
+
 def check_playback_window(keyword):
     """在同一个窗口句柄上检查进程和标题，避免向工具自身发送演奏输入。"""
     hwnd = pa.foreground_hwnd()
@@ -29,6 +38,7 @@ def check_playback_window(keyword):
         raise RuntimeError("请先将游戏切到前台，演奏已停止。")
     if keyword and keyword.casefold() not in pa._win_title(hwnd).casefold():
         raise RuntimeError("前台窗口不匹配，演奏已停止。")
+    return hwnd
 
 
 def progress_row(parent, content, status):

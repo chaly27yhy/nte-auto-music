@@ -137,6 +137,7 @@ def t_cli_fret_rejects_midi():
 
 def t_cli_export_and_loop():
     with tempfile.TemporaryDirectory(dir=HERE) as tmp, contextlib.redirect_stdout(io.StringIO()), \
+            mock.patch.object(ga, "CHORDS_FILE", str(Path(tmp, "chords.json"))), \
             mock.patch.object(ga, "send_mouse"), mock.patch.object(ga.pa, "start_panic"), \
             mock.patch.object(ga, "GuitarSender") as factory:
         source = Path(tmp, "source.mid")
@@ -146,7 +147,9 @@ def t_cli_export_and_loop():
         assert ga.read_sheet(dest).blocks == ga.midi_to_sheet(source)[0].blocks
         assert ga.main([str(source), "--to-sheet", str(source), "--dry-run"]) == 1
         assert source.read_bytes() == Path(MIDI).read_bytes()
+        assert ga.main([str(dest), "--countdown", "0"]) == 1  # 未校准时仍可导出，但不能实弹
         factory.assert_not_called()
+        ga.save_chords({"pages": {"1": {"pos": [[i, i + 1] for i in range(6)]}}})
         first = []
 
         def play(events, speed, stop_evt, **kwargs):

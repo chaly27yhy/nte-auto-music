@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 TITLE = "《异环》钢琴与吉他自动弹奏工具箱"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 
 def parse_args(argv=None):
@@ -77,7 +77,7 @@ def choose_instrument():
         row=0, column=0, sticky="w")
     tk.Label(body, text=f"NTE   /   v{VERSION}", font=("Segoe UI", 10, "bold"),
              bg=bg, fg="#50657e").grid(row=0, column=1, sticky="e")
-    tk.Label(body, text="先试听再实弹。试听只显示时间轴，不发声、不操作键鼠。",
+    tk.Label(body, text="先试听再实弹。已备好示例谱，试听只显示时间轴，不发声、不操作键鼠。",
              font=(font, 10), bg=bg, fg="#42566f").grid(
         row=1, column=0, columnspan=2, sticky="w", pady=(5, 18))
 
@@ -95,8 +95,16 @@ def choose_instrument():
         tk.Label(body, text=detail, bg=bg, fg="#42566f", font=(font, 10)).grid(
             row=3, column=i, pady=(7, 19))
 
+    preview = tk.Button(body, text="新手一键试听", command=lambda: choose("preview"),
+                        font=(font, 11, "bold"), fg="#19427f", bg="#e2edff",
+                        relief="flat", borderwidth=0, cursor="hand2", pady=7)
+    preview.grid(row=4, column=0, sticky="ew", padx=(0, 7), pady=(0, 16))
+    preview.bind("<Return>", lambda event: event.widget.invoke())
+    tk.Label(body, text="钢琴示例 · 前 10 秒 · 静音", bg=bg,
+             fg="#42566f", font=(font, 10)).grid(row=4, column=1, pady=(0, 16))
+
     warning = tk.Frame(body, bg="#fff0d8", padx=13, pady=10)
-    warning.grid(row=4, column=0, columnspan=2, sticky="ew")
+    warning.grid(row=5, column=0, columnspan=2, sticky="ew")
     tk.Label(warning, text="ACE 反作弊风险", bg="#fff0d8", fg="#85410c",
              font=(font, 10, "bold")).pack(anchor="w")
     tk.Label(warning, text="自动操作可能导致账号受限或封禁。仅在规则明确允许时使用。\n"
@@ -114,6 +122,9 @@ def choose_instrument():
 
 
 def main(argv=None):
+    from piano.cli_common import configure_utf8
+
+    configure_utf8()
     args = parse_args(argv)
     if args.self_check:
         return self_check()
@@ -124,6 +135,8 @@ def main(argv=None):
         instrument = "guitar"
     else:
         instrument = choose_instrument()
+    if instrument == "preview":
+        return piano.main(quick_preview=True)
     if instrument == "piano":
         return piano.main()
     if instrument == "guitar":

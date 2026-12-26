@@ -32,7 +32,7 @@ details = vi.VSVersionInfo(
 a = Analysis(
     [str(ROOT / "launcher.py")],
     pathex=[str(ROOT), str(ROOT / "piano"), str(ROOT / "guitar")],
-    hiddenimports=["piano.gui", "guitar.gui", "piano_auto", "gui_common",
+    hiddenimports=["piano.gui", "guitar.gui", "piano_auto", "gui_common", "cli_common",
                    "guitar_auto", "guitar_keys", "tkinter", "tkinter.ttk"],
 )
 pyz = PYZ(a.pure)
@@ -60,4 +60,5 @@ for folder, files in examples.items():
     (output / folder).mkdir(parents=True, exist_ok=True)
     for filename in files:
         copyfile(ROOT / folder / filename, output / folder / filename)
+# 构建者可能已在源码目录校准过。始终新建空页，不复制 chords.json 或 chords.example.json。
 (output / "guitar/chords.json").write_text('{"pages": {}}\n', encoding="utf-8")

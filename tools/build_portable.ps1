@@ -49,6 +49,13 @@ if (-not (Test-Path -LiteralPath (Join-Path $package "$name.exe") -PathType Leaf
     -not (Test-Path -LiteralPath (Join-Path $package '_internal') -PathType Container)) {
     throw '缺少 EXE 或 _internal，请检查 PyInstaller 输出。'
 }
+# 在压缩前检查整个暂存目录，示例和本机校准都不得进入便携包。
+$calibration = Join-Path $package 'guitar\chords.json'
+$configs = @(Get-ChildItem -LiteralPath $package -Filter 'chords*.json' -Recurse -File -Force)
+if ($configs.Count -ne 1 -or $configs[0].FullName -ne $calibration -or
+    [IO.File]::ReadAllText($calibration) -cnotmatch '^\s*\{\s*"pages"\s*:\s*\{\s*\}\s*\}\s*$') {
+    throw '便携包只能包含空白的 guitar\chords.json，请检查校准文件。'
+}
 New-Item -Path $dist -ItemType Directory -Force | Out-Null
 & $pythonExe -m zipfile -c $zip $package
 if ($LASTEXITCODE -ne 0) { throw "压缩失败，退出码 $LASTEXITCODE" }

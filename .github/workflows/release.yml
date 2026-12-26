@@ -24,6 +24,18 @@ jobs:
         with:
           python-version: "3.12"
           architecture: x64
+      - name: Verify release tag matches launcher.VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: python
+        run: |
+          import os
+          from runpy import run_path
+
+          version = run_path("launcher.py")["VERSION"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Release tag {tag!r} does not match launcher.VERSION (expected v{version})")
+          print(f"Verified release tag {tag}")
       - name: Piano
         run: python piano/tests/run_all.py
       - name: Guitar
@@ -65,7 +77,8 @@ jobs:
                            "piano/scores/twinkle.txt", "guitar/songs/example.txt", "guitar/chords.json"):
                   if not (app / name).exists():
                       raise SystemExit(f"Missing {name}")
-              if json.loads((app / "guitar/chords.json").read_text(encoding="utf-8")) != {"pages": {}}:
+              config = app / "guitar/chords.json"
+              if list(app.rglob("chords*.json")) != [config] or json.loads(config.read_text(encoding="utf-8")) != {"pages": {}}:
                   raise SystemExit("Do not publish machine-specific calibration")
               subprocess.run([app / "NTE-Auto-Music.exe", "--self-check"], cwd=dest, check=True, timeout=60)
       - uses: actions/upload-artifact@v7

@@ -1,6 +1,6 @@
 # 《异环》钢琴与吉他自动弹奏工具箱
 
-在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.0 便携版**把钢琴和吉他放在同一个入口，适用于 Windows x64，解压即用，无需安装 Python。
+在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.1 便携版**把钢琴和吉他放在同一个入口，适用于 Windows x64，解压即用，无需安装 Python。
 
 **[下载 Windows 便携版 ZIP](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/NTE-Auto-Music-win64.zip)** · [下载 SHA256SUMS.txt](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/SHA256SUMS.txt) · [所有版本](https://github.com/chaly27yhy/nte-auto-music/releases)
 
@@ -17,9 +17,9 @@
 ## 便携版快速开始
 
 1. 下载 **`NTE-Auto-Music-win64.zip`**，右键选择「全部解压」。保留整个 `NTE-Auto-Music` 文件夹，尤其是 EXE 旁的 `_internal`。发布页的 `Source code` 是给开发者的源码。
-2. 双击 **`NTE-Auto-Music.exe`**，选择「钢琴」。在「曲谱文件」里选 [twinkle.txt](piano/scores/twinkle.txt)，点 **试听（不按键）**。日志出现 **42 个音符**就说明读谱成功，全程不需要打开游戏。
-3. 想试吉他时，打开 `启动吉他界面.bat`，选「和弦圆盘」和 [example.txt](guitar/songs/example.txt)，点 **试听（不弹）**。第一次实弹圆盘前先[校准六个扇区](docs/quickstart.md#首次校准吉他圆盘)。
-4. 确认规则允许后，进入游戏对应乐器界面，点「扫描窗口」并选中游戏标题。点「开始弹奏」或「开始演奏」，在倒计时结束前切回游戏。想中止时按 **F12** 或点「停止」。
+2. 双击 **`NTE-Auto-Music.exe`**，点 **新手一键试听**，立即查看钢琴示例 [twinkle.txt](piano/scores/twinkle.txt) 前 10 秒的时间轴。全曲共 **42 个音符**，无需打开游戏。
+3. 直接打开钢琴或吉他界面时，示例已选好，点 **试听（不按键）** 即可。想看吉他扫弦，切到「和弦圆盘」试听 [example.txt](guitar/songs/example.txt)。源码和便携版的圆盘校准均从空页开始，第一次实弹前先[校准六个扇区](docs/quickstart.md#首次校准吉他圆盘)。
+4. 确认规则允许后，进入游戏对应乐器界面，点「扫描窗口」并选中游戏标题。**钢琴界面实弹必须指定目标窗口。** 点「开始弹奏」或「开始演奏」，在倒计时结束前切回游戏。按 **F12** 或点「停止」可中止。
 
 已选好乐器时，也可直接双击 `启动钢琴界面.bat` 或 `启动吉他界面.bat`。两个快捷入口都只打开界面。下载链接指向最新正式版，若尚无附件，请查看[发布页与校验说明](docs/troubleshooting.md#下载与校验)。
 
@@ -38,7 +38,7 @@
 
 | 钢琴界面 | 吉他界面 |
 | --- | --- |
-| ![钢琴自动弹奏图形界面，显示生日歌试听时间轴与键位映射](docs/screenshots/piano-gui.png) | ![吉他自动弹奏图形界面，显示和弦圆盘模式试听时间轴](docs/screenshots/guitar-gui.png) |
+| ![钢琴界面，显示小星星前 10 秒的时间轴和实弹窗口要求](docs/screenshots/piano-gui.png) | ![吉他界面，显示和弦圆盘试听时间轴和当前页校准数量](docs/screenshots/guitar-gui.png) |
 
 [B 站实录一](https://www.bilibili.com/video/BV1fqJi6HE98/) · [B 站实录二](https://www.bilibili.com/video/BV1tKsQ64Eoh/)
 
@@ -62,7 +62,7 @@ python guitar/guitar_auto.py guitar/songs/crosspage.txt --dry-run
 python guitar/guitar_auto.py guitar/songs/fret_example.txt --mode fret --dry-run
 ```
 
-更多参数见[钢琴命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/piano/README.md)和[吉他命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/guitar/README.md)。
+`--dry-run` 不能与 `--self-test`、`--click-test`、`--key-test` 或 `--calibrate` 同用。吉他 MIDI 导出仍可搭配 `--to-sheet`。更多参数见[钢琴命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/piano/README.md)和[吉他命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/guitar/README.md)。
 
 ## 本地验证与构建
 
@@ -84,10 +84,12 @@ python -m venv .venv
 .\tools\build_portable.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
-产物是 `dist/NTE-Auto-Music-win64.zip` 和 `dist/SHA256SUMS.txt`。[Release 工作流](https://github.com/chaly27yhy/nte-auto-music/actions/workflows/release.yml)会在 Windows 上测试、打包、核验哈希，再从 ZIP 解压运行 EXE 自检。手动运行只生成可下载的 Artifact。推送 `v*` 标签且全部检查通过时，独立的发布任务才会创建 Release 并附上这两个文件。
+产物是 `dist/NTE-Auto-Music-win64.zip` 和 `dist/SHA256SUMS.txt`。[Release 工作流](https://github.com/chaly27yhy/nte-auto-music/actions/workflows/release.yml)会在 Windows 上测试、打包、核验哈希，再从 ZIP 解压运行 EXE 自检。手动运行只生成可下载的 Artifact。推送的标签必须与 `v` 加 `launcher.VERSION` 完全一致。全部检查通过后，发布任务才会创建 Release 并附上这两个文件。
 
 如果 PowerShell 提示脚本未签名，请保留系统的执行策略。可在信任的本地工作目录检出源码后构建，也可在 GitHub Actions 中手动运行 **Windows portable release**。便携版用户无需运行构建脚本。
 
 ## 许可
 
 代码采用 [MIT License](LICENSE)。游戏名称及相关标识归各自权利人所有。请只导入、演奏和分享有权使用的曲谱。
+
+[茶理的小站](https://chaly27yhy.github.io/chaly27-site/) · [《异环》离线知识助手](https://chaly27yhy.github.io/nte-rag/)

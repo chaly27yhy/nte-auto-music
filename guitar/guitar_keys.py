@@ -21,15 +21,13 @@ guitar_auto.py。
 """
 
 import argparse
-import ctypes
 import os
 import sys
-import threading
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "piano"))
 import piano_auto as pa  # noqa: E402  复用 MIDI/简谱解析、播放循环、F12 急停
+import cli_common  # noqa: E402
 
 # 三排键位，从低到高；每排 12 个半音，构成 E 起始的 36 个音
 # 低音行最后一个键是 Enter，程序里用 "\r" 表示
@@ -163,6 +161,7 @@ def self_test():
 
 
 def main(argv=None):
+    cli_common.configure_utf8()
     ap = argparse.ArgumentParser(
         description="异环吉他自动弹奏（钢琴键模式：36 个独立音键）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -186,7 +185,7 @@ def main(argv=None):
     ap.add_argument("--key-test", metavar="KEY", help="只按一下指定键，用来确认游戏键位（如 Z）")
     ap.add_argument("--loop", action="store_true", help="循环，F12 停止")
     ap.add_argument("--limit", type=float, default=0.0, help="只弹开头 N 秒")
-    args = ap.parse_args(argv)
+    args = cli_common.parse_playback_args(ap, argv)
 
     if args.mapping:
         print_mapping()
@@ -196,18 +195,9 @@ def main(argv=None):
         return 0
     if args.key_test:
         key = "\r" if args.key_test.lower() in ("enter", "return", "\\r") else args.key_test
-        sender = Sender(scancode=not args.no_scancode)
-        print(f"{args.countdown:.0f} 秒后按一下「{key_label(key)}」，请切到游戏的钢琴键模式听音…")
-        for i in range(int(args.countdown), 0, -1):
-            print(i, end=" ", flush=True)
-            time.sleep(1)
-        print()
-        sender.key_down(key)
-        time.sleep(max(args.hold, 0.08))
-        sender.key_up(key)
-        sender.release_all()
-        print("按完了。")
-        return 0
+        print(f"{args.countdown:.0f} 秒后按一下「{key_label(key)}」，请切到游戏的钢琴键模式（F12 停止）")
+        actions = [(0, 1, "down", key, None), (max(args.hold, 0.08), 0, "up", key, None)]
+        return pa.play_keyboard_cli(args, actions, sender_class=Sender)
     if not args.song:
         ap.print_help()
         return 2
@@ -235,39 +225,8 @@ def main(argv=None):
         return 0
 
     actions = build_actions(timeline, args.hold, args.sustain)
-    print(f"\n{args.countdown:.0f} 秒后开始，请切到游戏并打开「钢琴键模式」（F12 中途停止）")
-    for i in range(int(args.countdown), 0, -1):
-        print(i, end=" ", flush=True)
-        time.sleep(1)
-    print()
-
-    guard = pa._focus_guard(args)
-    if guard:
-        guard()
-
-    stop = threading.Event()
-    pa.start_panic(stop)
-    if args.post:
-        hwnd = pa.find_window(args.window) if args.window else pa.foreground_hwnd()
-        if not hwnd:
-            print("兼容模式找不到目标窗口：先用 --window 指定窗口标题")
-            return 1
-        sender = Sender(scancode=not args.no_scancode, mode="post", hwnd=hwnd)
-    else:
-        sender = Sender(scancode=not args.no_scancode)
-
-    try:
-        pa.play(actions, args.speed, 0.0, stop, sender, guard=guard, loop=args.loop)
-    except RuntimeError as e:
-        print(f"\n{e}")
-        return 1
-    except KeyboardInterrupt:
-        stop.set()
-        print("\n已中断")
-    finally:
-        sender.release_all()
-    print("结束。")
-    return 0
+    print(f"\n{args.countdown:.0f} 秒后开始，请切到游戏并打开「钢琴键模式」（F12 停止）")
+    return pa.play_keyboard_cli(args, actions, speed=args.speed, loop=args.loop, sender_class=Sender)
 
 
 if __name__ == "__main__":

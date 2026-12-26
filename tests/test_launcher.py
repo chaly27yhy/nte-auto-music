@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tkinter as tk
 import unittest
 from unittest import mock
@@ -17,6 +18,104 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import launcher  # noqa: E402
+
+
+class PlaybackSafetyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        piano, guitar = launcher.load_guis()
+        cls.pa, cls.ga, cls.gk = piano.pa, guitar.ga, guitar.gk
+
+    def test_stop_during_final_wait_drops_event(self):
+        for progress in (None, mock.Mock()):
+            for mode in ("piano", "keys", "wheel"):
+                stop, sender = threading.Event(), mock.Mock()
+                with self.subTest(mode=mode, progress=progress is not None), \
+                        mock.patch.object(self.pa, "_sleep_until", side_effect=lambda _: stop.set()), \
+                        mock.patch.object(self.ga, "set_cursor") as move, \
+                        mock.patch.object(self.ga, "send_mouse") as mouse:
+                    if mode == "wheel":
+                        wheel = self.ga.GuitarSender({"G": (10, 20)})
+                        wheel.play_events([(0.05, "move", "G"), (0.06, "down", "G")],
+                                          1, stop, on_progress=progress)
+                    else:
+                        notes = [(0.05, 0.5, 60)]
+                        actions = (self.pa.build_actions(notes, 48, 0.1, False) if mode == "piano"
+                                   else self.gk.build_actions(notes))
+                        self.pa.play(actions, 1, 0, stop, sender, on_progress=progress)
+                    self.assertTrue(stop.is_set())
+                    self.assertFalse(sender.mock_calls)
+                    move.assert_not_called()
+                    mouse.assert_not_called()
+
+    def test_stop_during_compound_action(self):
+        stop = threading.Event()
+        sender = mock.Mock()
+        sender.mod_on.side_effect = lambda _: stop.set()
+        self.pa.play([(0, 1, "down", "A", "shift")], 1, 0, stop, sender)
+        sender.key_down.assert_not_called()
+        stop.clear()
+        wheel = self.ga.GuitarSender({}, page="1")
+        with mock.patch.object(wheel, "_tap", side_effect=lambda _: stop.set()) as tap:
+            wheel.play_events([(0, "switch", "4")], 1, stop)
+        tap.assert_called_once_with("T")
+        self.assertEqual(wheel.page, 2)
+
+    def test_stop_releases_held_input_without_starting_another_action(self):
+        listeners = []
+        with mock.patch.object(self.pa, "start_panic", side_effect=listeners.append), \
+                mock.patch.object(self.gk, "Sender") as factory, contextlib.redirect_stdout(io.StringIO()):
+            sender = factory.return_value
+            sender.key_down.side_effect = lambda _: listeners[0].set()
+            self.assertEqual(self.gk.main(["--key-test", "Z", "--countdown", "0"]), 0)
+            sender.key_down.assert_called_once_with("Z")
+            sender.release_all.assert_called_once()
+
+        stop = threading.Event()
+        wheel = self.ga.GuitarSender({}, click_hold=0)
+        with mock.patch.object(self.ga, "send_mouse", side_effect=lambda _: stop.set()) as mouse:
+            wheel.play_events([(0, "down", "G"), (0, "up", "G")], 1, stop)
+        self.assertEqual(mouse.call_args_list, [mock.call(self.ga.MOUSEEVENTF_RIGHTDOWN),
+                                                mock.call(self.ga.MOUSEEVENTF_RIGHTUP)])
+
+    def test_dry_run_rejects_tests_and_calibration_before_input(self):
+        for module, flags in (
+            (self.pa, ["--self-test"]), (self.gk, ["--key-test", "Z"]),
+            (self.ga, ["--click-test", "G"]), (self.ga, ["--calibrate", "1"]),
+            (self.gk, ["--self-test"]), (self.ga, ["--self-test"]),
+        ):
+            for argv in (["--dry-run"] + flags, flags + ["--dry-run"]):
+                error = io.StringIO()
+                with self.subTest(module=module.__name__, argv=argv), \
+                        contextlib.redirect_stderr(error), \
+                        mock.patch.object(self.pa, "run_self_test", side_effect=AssertionError), \
+                        mock.patch.object(self.pa, "start_panic", side_effect=AssertionError), \
+                        mock.patch.object(self.gk, "Sender", side_effect=AssertionError), \
+                        mock.patch.object(self.ga, "load_chords", side_effect=AssertionError), \
+                        mock.patch.object(self.ga, "calibrate", side_effect=AssertionError):
+                    with self.assertRaises(SystemExit) as exc:
+                        module.main(argv)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("--dry-run", error.getvalue())
+                    self.assertIn("不能与 " + flags[0], error.getvalue())
+
+    def test_cli_stop_before_countdown_prevents_input(self):
+        data = {"pages": {"1": {"pos": [[i, i] for i in range(6)]}}}
+        with mock.patch.object(self.pa, "start_panic", side_effect=lambda stop: stop.set()), \
+                mock.patch.object(self.pa, "_make_sender", side_effect=AssertionError), \
+                mock.patch.object(self.ga, "GuitarSender", side_effect=AssertionError), \
+                mock.patch.object(self.ga, "load_chords", return_value=data), \
+                mock.patch.object(self.ga, "_beep", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for module, argv in (
+                (self.pa, [str(ROOT / "piano/scores/twinkle.txt")]),
+                (self.pa, ["--self-test"]),
+                (self.gk, [str(ROOT / "piano/scores/twinkle.txt")]),
+                (self.ga, [str(ROOT / "guitar/songs/example.txt")]),
+                (self.gk, ["--key-test", "Z"]), (self.ga, ["--click-test", "G"]),
+            ):
+                with self.subTest(module=module.__name__, argv=argv):
+                    self.assertEqual(module.main(argv), 0)
 
 
 class LauncherTests(unittest.TestCase):
@@ -48,7 +147,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_chooser_buttons_and_warning(self):
         # 在隐藏窗口里调用 Tk 按钮命令，不移动鼠标、不启动演奏。
-        for caption, result in (("钢琴", "piano"), ("吉他", "guitar")):
+        for caption, result in (("钢琴", "piano"), ("吉他", "guitar"), ("新手一键试听", "preview")):
             root = tk.Tk()
             root.withdraw()
 
@@ -61,7 +160,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn("ACE", texts)
                 self.assertIn("先试听再实弹", texts)
                 buttons = {w["text"]: w for w in controls if isinstance(w, tk.Button)}
-                self.assertEqual(set(buttons), {"钢琴", "吉他"})
+                self.assertIn("前 10 秒", texts)
+                self.assertEqual(set(buttons), {"钢琴", "吉他", "新手一键试听"})
                 buttons[caption].invoke()
 
             with mock.patch.object(tk, "Tk", return_value=root), \
@@ -71,7 +171,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_instrument_startup_and_preview(self):
         piano, guitar = launcher.load_guis()
-        for instrument, gui, title in (("piano", piano, "钢琴"), ("guitar", guitar, "吉他")):
+        for instrument, gui, title in (("piano", piano, "钢琴"), ("guitar", guitar, "吉他"),
+                                       ("preview", piano, "钢琴")):
             with self.subTest(instrument=instrument), tempfile.TemporaryDirectory() as tmp:
                 root = tk.Tk()
                 root.withdraw()
@@ -83,43 +184,98 @@ class LauncherTests(unittest.TestCase):
                     return created[-1]
 
                 try:
+                    store = Path(tmp, "nte-auto-music", "guitar_recent.json" if gui is guitar else "piano_recent.json")
+                    gui.pa.record_recent_score(str(store), str(ROOT / "piano/scores/birthday.txt"))
                     with mock.patch.dict(os.environ, LOCALAPPDATA=tmp), \
                             mock.patch.object(tk, "Tk", return_value=root), \
                             mock.patch.object(root, "mainloop"), \
                             mock.patch.object(gui, "App", side_effect=build), \
-                            mock.patch.object(launcher, "choose_instrument", return_value=instrument):
+                            mock.patch.object(launcher, "choose_instrument", return_value=instrument), \
+                            mock.patch.object(gui, "messagebox") as messages, \
+                            mock.patch.object(gui.pa, "start_panic", side_effect=AssertionError), \
+                            mock.patch.object(guitar.ga, "send_mouse", side_effect=AssertionError):
                         self.assertEqual(launcher.main([]), 0)
+                        app = created[0]
+                        self.assertEqual(Path(app.path.get()).name, "twinkle.txt")
+                        self.assertEqual(Path(app.combo["values"][0]).name, "birthday.txt")
+                        app.window_title.set("")
+                        if instrument != "preview":
+                            app.preview_btn.invoke()
+                        root.update()
                     self.assertIn(title, root.title())
                     self.assertEqual(len(created), 1)
-                    app = created[0]
                     self.assertEqual(Path(app.recent_path).parent, Path(tmp, "nte-auto-music"))
-                    if gui is guitar:
-                        app.mode.set("chord")
-                        app.on_mode_change()
-                        app.path.set(str(Path(gui.SONGS, "example.txt")))
-                    else:
-                        app.path.set(os.path.join("scores", "twinkle.txt"))
-                    with mock.patch.object(gui, "messagebox") as messages, \
-                            mock.patch.object(guitar.ga, "CHORDS_FILE", str(Path(tmp, "chords.json"))):
-                        app.preview()
                     self.assertFalse(messages.mock_calls)
-                    root.update()
                     if gui is guitar:
                         app._drain_log()
-                    self.assertIn("下扫" if gui is guitar else "音符 42 个", app.logbox.get("1.0", "end"))
+                    output = app.logbox.get("1.0", "end")
+                    self.assertIn("动作数：84" if gui is guitar else "音符 42 个", output)
+                    if instrument == "preview":
+                        self.assertIn("前 10 秒", app.status.get())
+                        times = [float(line.split("s")[0]) for line in output.splitlines() if "→" in line]
+                        self.assertTrue(9 <= max(times) < 10, times)
                     self.assertFalse(app.playing)
                 finally:
-                    root.destroy()
+                    if created:
+                        created[0].on_close()
+                    else:
+                        root.destroy()
 
     def test_self_check_from_another_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, CI="true", PYTHONUTF8="1", LOCALAPPDATA=tmp)
+            env = dict(os.environ, CI="true", PYTHONUTF8="0", PYTHONIOENCODING="cp936", LOCALAPPDATA=tmp)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "launcher.py"), "--self-check"],
                 cwd=tmp, env=env, capture_output=True, encoding="utf-8", timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("[OK]", result.stdout)
+            self.assertEqual(launcher.VERSION, "1.0.1")
+            self.assertEqual(result.stdout.strip(), f"[OK] {launcher.TITLE} v1.0.1 离线自检通过")
+            self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_missing_quick_preview_sample_does_not_open_recent_score(self):
+        piano, _ = launcher.load_guis()
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, LOCALAPPDATA=tmp), \
+                mock.patch.object(tk, "Tk", return_value=root), \
+                mock.patch.object(root, "mainloop", side_effect=root.update), \
+                mock.patch.object(piano, "SAMPLE", "scores/missing.txt"), \
+                mock.patch.object(piano, "messagebox") as messages, \
+                mock.patch.object(piano.pa, "read_score") as read:
+            recent = Path(tmp, "nte-auto-music", "piano_recent.json")
+            piano.pa.record_recent_score(str(recent), str(ROOT / "piano/scores/birthday.txt"))
+            self.assertEqual(piano.main(quick_preview=True), 0)
+            messages.showerror.assert_called_once()
+            read.assert_not_called()
+
+    def test_encoding_handles_unavailable_and_replaced_streams(self):
+        from piano.cli_common import configure_utf8
+
+        out, err = mock.Mock(), mock.Mock()
+        out.reconfigure.side_effect = io.UnsupportedOperation
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            configure_utf8()
+        for stream in (out, err):
+            stream.reconfigure.assert_called_once_with(encoding="utf-8", errors="replace")
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(sys, "stdout", None):
+            configure_utf8()
+
+    def test_cli_utf8_pipes_with_legacy_code_page(self):
+        env = dict(os.environ, CI="true", PYTHONUTF8="0", PYTHONIOENCODING="cp936")
+        for script in ("piano/piano_auto.py", "guitar/guitar_auto.py", "guitar/guitar_keys.py"):
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, str(ROOT / script), "--help"],
+                                        env=env, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("自动弹奏", result.stdout)
+                self.assertEqual(result.stderr, "")
+                # 用无效的中文选项验证错误流，也不会触发实弹。
+                result = subprocess.run([sys.executable, str(ROOT / script), "--无效选项"],
+                                        env=env, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--无效选项", result.stderr)
 
     def test_self_check_no_window_or_input_even_without_console(self):
         piano, guitar = launcher.load_guis()
@@ -168,7 +324,37 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(Path(self.pa.app_root()), ROOT)
             self.assertEqual(Path(self.piano.SCORES), ROOT / "piano" / "scores")
             self.assertEqual(Path(self.guitar.SONGS), ROOT / "guitar" / "songs")
-            self.assertEqual(Path(self.ga.resolve_chords_file()), ROOT / "guitar" / "chords.json")
+            local = ROOT / "guitar/chords.local.json"
+            self.assertEqual(Path(self.ga.resolve_chords_file()), local if local.is_file() else ROOT / "guitar/chords.json")
+
+    def test_source_calibration_preserves_tracked_default(self):
+        local = self.chords.with_name("chords.local.json")
+        data = {"pages": {"1": {"names": ["G"], "pos": [[10, 20]]}}}
+        with mock.patch.object(sys, "frozen", False), \
+                mock.patch.object(self.pa, "app_root", return_value=str(self.portable)), \
+                mock.patch.object(self.ga, "CHORDS_FILE", str(self.chords)):
+            self.assertEqual(self.ga.load_chords(), {"pages": {}})
+            self.ga.save_chords(data)
+            self.assertEqual(Path(self.ga.CHORDS_FILE), local)
+            self.assertEqual(Path(self.ga.resolve_chords_file()), local)
+            self.assertEqual(self.ga.load_chords(), data)
+            self.assertEqual(json.loads(self.chords.read_text(encoding="utf-8")), {"pages": {}})
+        self.assertEqual(Path(self.ga.resolve_chords_file()), self.chords)
+
+    def test_empty_default_never_uses_example(self):
+        default = ROOT / "guitar/chords.json"
+        example = ROOT / "guitar/chords.example.json"
+        self.assertEqual(json.loads(default.read_text(encoding="utf-8")), {"pages": {}})
+        with mock.patch.object(self.ga, "CHORDS_FILE", str(example)):
+            sample = self.ga.load_chords()
+            self.assertEqual(sample["screen"], [2560, 1600])
+            self.assertEqual(len(self.ga.calibrated_pages(sample)), 5)
+        shutil.copyfile(example, self.chords.with_name("chords.example.json"))
+        with mock.patch.object(self.ga, "CHORDS_FILE", str(self.chords)):
+            self.assertEqual(self.ga.load_chords(), {"pages": {}})
+            self.chords.unlink()
+            self.assertEqual(self.ga.load_chords(), {"pages": {}})
+            self.assertFalse(self.chords.exists())
 
     def test_frozen_external_then_internal_per_directory(self):
         self.assertEqual(Path(self.pa.app_root()), self.portable)
@@ -188,11 +374,13 @@ class ResourceTests(unittest.TestCase):
                 self.ga.print_mapping("1")
             self.assertIn("校准本页", output.getvalue())
             self.assertNotIn("python guitar_auto.py", output.getvalue())
-            self.chords.write_text('{"pages": []}', encoding="utf-8")
-            with self.assertRaises(ValueError):
-                self.ga.load_chords()
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(launcher.self_check(), 1)
+            for invalid in ({"pages": []}, {"screen": [100]}, {"pages": {"1": {"pos": [[1]]}}},
+                            {"pages": {"1": {"pos": [["not a pixel", 2]]}}}):
+                self.chords.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.ga.load_chords()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(launcher.self_check(), 1)
 
     def test_writable_portable_wins_over_saved_fallback(self):
         self.fallback.parent.mkdir(parents=True)

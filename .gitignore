@@ -13,5 +13,6 @@ dist/
 .DS_Store
 Thumbs.db
 
-# 实机检查可能包含桌面截图和本地报告。
+# 本机圆盘校准、实机检查截图和报告。
 /guitar/_check/
+/guitar/chords.local.json

@@ -28,6 +28,36 @@ def t_pages():
     assert f["VII"] == [1, 1] and f["XXIV"] == [6, 6] and f["Zero"] == [1, 1], f
 
 
+def t_calibration_warnings():
+    xy = [[i, i + 1] for i in range(6)]
+    data = {"screen": [1920, 1080], "pages": {
+        "1": {"pos": xy}, "2": {"pos": xy.copy()}, "3": {"pos": [None] * 6}}}
+    with mock.patch.object(ga, "screen_size", return_value=[1920, 1080]):
+        assert ga.calibrated_pages(data) == ["1", "2"]
+        assert not ga.calibration_warnings(data, "1", ["1", "2", "3"])
+        data["pages"]["2"]["pos"][3] = xy[0]
+        assert not ga.calibration_warnings(data, "1", ["1"])
+        for start, used in (("1", ["1", "2"]), ("2", ["3"])):
+            warnings = ga.calibration_warnings(data, start, used)
+            assert len(warnings) == 1 and "第 2 页" in warnings[0] and "坐标重复" in warnings[0]
+    print("校准告警仅检查实际使用页，跨页复用不误报 OK")
+
+
+def t_recalibrate_one_page():
+    old = {"screen": [1280, 720], "pages": {"1": {"pos": [[1, 2]]}}}
+    with mock.patch.object(ga, "load_chords", return_value=old), \
+            mock.patch.object(ga, "save_chords") as save, \
+            mock.patch.object(ga, "screen_size", return_value=[1920, 1080]), \
+            mock.patch.object(ga, "cursor_pos", side_effect=[(i, i + 1) for i in range(6)]), \
+            mock.patch.object(ga.time, "sleep"), mock.patch.object(ga, "_beep"), mock.patch("builtins.print"):
+        ga.calibrate("2")
+        data = save.call_args.args[0]
+        assert not ga.calibration_warnings(data, "2", ["2"])
+        warnings = ga.calibration_warnings(data, "2", ["1", "2"])
+        assert len(warnings) == 1 and "第 1 页" in warnings[0] and "1280×720" in warnings[0]
+    print("单页重新校准保留其余页的分辨率 OK")
+
+
 def t_legacy():
     old = {"pages": {"1": {"G": [10, 20], "Em": [30, 40], "Am": [50, 60],
                            "D": [70, 80], "Bm": [90, 100], "C": [110, 120]}}}
@@ -171,7 +201,8 @@ def t_progress():
 
 
 def main():
-    for fn in (t_pages, t_legacy, t_sheet, t_crosspage, t_switch_exec, t_mouse_packets, t_progress):
+    for fn in (t_pages, t_calibration_warnings, t_recalibrate_one_page, t_legacy, t_sheet,
+               t_crosspage, t_switch_exec, t_mouse_packets, t_progress):
         fn()
     print("guitar_auto 页面/模式测试通过（和弦页 / 品格页 / 旧坐标迁移 / 跨页翻页 / 翻页执行）")
 

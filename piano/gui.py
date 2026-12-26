@@ -21,6 +21,7 @@ import gui_common as ui  # noqa: E402
 
 SCORES = pa.resource_dir("piano", "scores")
 HERE = os.path.dirname(SCORES)
+SAMPLE = os.path.join("scores", "twinkle.txt")
 
 
 def score_files():
@@ -85,7 +86,7 @@ class App:
         # 窗口标题和选项分行显示，窄窗口下仍可编辑长标题。
         row = ttk.Frame(frm)
         row.pack(fill="x", **pad)
-        ttk.Label(row, text="前台窗口含（可选）").pack(side="left")
+        ttk.Label(row, text="前台窗口含（实弹必填）").pack(side="left")
         self.window_combo = ttk.Combobox(row, textvariable=self.window_title, width=24)
         self.window_combo.pack(side="left", fill="x", expand=True, padx=6)
         self.scan_btn = ttk.Button(row, text="扫描窗口", command=self.scan_windows)
@@ -101,13 +102,14 @@ class App:
         # 操作按钮
         row = ttk.Frame(frm)
         row.pack(fill="x", **pad)
+        self.preview_btn = ttk.Button(row, text="试听（不按键）", command=self.preview)
+        self.preview_btn.pack(side="left", padx=(0, 6))
         self.start_btn = ttk.Button(row, text="▶ 开始弹奏", command=self.start)
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(row, text="■ 停止 (F12)", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(row, text="试听（不按键）", command=self.preview).pack(side="left")
-        ttk.Button(row, text="键位表", command=self.show_mapping).pack(side="left", padx=6)
-        ttk.Button(row, text="诊断窗口", command=self.diagnose).pack(side="left")
+        ttk.Button(row, text="键位表", command=self.show_mapping).pack(side="left")
+        ttk.Button(row, text="诊断窗口", command=self.diagnose).pack(side="left", padx=6)
 
         # 日志
         self.logbox = tk.Text(frm, height=14, wrap="word", state="disabled")
@@ -116,7 +118,7 @@ class App:
         self.logbox.pack(side="left", fill="both", expand=True, pady=(10, 0))
         sb.pack(side="left", fill="y", pady=(10, 0))
 
-        self.status = tk.StringVar(value="就绪。点击「开始弹奏」后，在倒计时内切到游戏窗口。")
+        self.status = tk.StringVar(value="点「试听（不按键）」查看静音时间轴。实弹前请先扫描并选择游戏窗口。")
         self.progress, self.time_label = ui.progress_row(root, frm, self.status)
         ui.fit_controls(root, self.logbox, 680, 500)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -140,8 +142,8 @@ class App:
         recent = pa.load_recent_scores(self.recent_path)
         items = ui.score_choices(HERE, recent, score_files())
         self.combo.configure(values=items)
-        if not self.path.get() and items:
-            self.path.set(items[0])
+        if not self.path.get().strip():
+            self.path.set(ui.initial_score(HERE, items, SAMPLE))
 
     def _remember(self, path):
         try:
@@ -223,7 +225,7 @@ class App:
             self.path.set(p)
             self._remember(p)
 
-    def preview(self):
+    def preview(self, seconds=None):
         got = self.load()
         if not got:
             return
@@ -243,11 +245,17 @@ class App:
         with contextlib.redirect_stdout(buf):
             folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
             total = max(t + d for t, d, m in timeline)
-            pa.show(timeline, base, limit=25)
+            limit = 25 if seconds is None else sum(t < seconds for t, _d, _m in timeline)
+            pa.show(timeline, base, limit=limit)
         self.log(f"—— 试听：{os.path.basename(p)} ——")
         self.log(f"音符 {len(timeline)} 个，时长 {total:.1f}s，base={base}"
                  + (f"，{folded} 个音超出音域，已按八度折叠" if folded else ""))
         self.log(buf.getvalue().rstrip())
+        if not self.playing:
+            scope = f"前 {seconds} 秒" if seconds is not None else "开头"
+            self.status.set(f"已显示{scope}的时间轴。全曲 {len(timeline)} 个音符，静音试听未发送按键。")
+            if seconds is not None:
+                self.root.after(0, self.logbox.yview_moveto, 0)  # 新手首次打开时从时间零点开始看
 
     def show_mapping(self):
         buf = io.StringIO()
@@ -271,6 +279,11 @@ class App:
     def start(self):
         if self.playing:
             return
+        window = self.window_title.get().strip()
+        if not window:
+            messagebox.showwarning("请选择目标窗口", "实弹前请点「扫描窗口」选择游戏窗口，或输入游戏窗口标题。\n"
+                                   "只看时间轴可直接点「试听（不按键）」。")
+            return
         got = self.load()
         if not got:
             return
@@ -279,7 +292,7 @@ class App:
         # Tk 变量在主线程一次性读取，当前一轮的速度和总时长保持一致。
         try:
             args = argparse.Namespace(
-                window=self.window_title.get().strip() or None, ignore_focus=False,
+                window=window, ignore_focus=False,
                 post=self.post.get(), no_scancode=False, countdown=self.countdown.get(),
                 speed=self.speed.get(), humanize=self.humanize.get())
             hold = self.hold.get()
@@ -318,11 +331,14 @@ class App:
             if self.stop_evt.is_set():
                 return
 
-            def guard():
-                ui.check_playback_window(args.window)
+            target = ui.check_playback_window(args.window)
 
-            guard()
-            sender = pa._make_sender(args)
+            def guard():
+                if ui.check_playback_window(args.window) != target:
+                    raise RuntimeError("前台窗口已切换，演奏已停止。")
+
+            # 兼容模式也只发给刚核验的前台窗口，避免另一个同名窗口收到输入。
+            sender = pa._make_sender(args, hwnd=target)
             self.set_status("弹奏中… F12 可停止")
             pa.play(actions, args.speed, args.humanize, self.stop_evt, sender,
                     guard=guard, loop=False, on_progress=self._on_progress)
@@ -362,12 +378,17 @@ class App:
             self.root.destroy()
 
 
-def main():
+def main(quick_preview=False):
     root = tk.Tk()
     app = App(root)
+    if quick_preview:
+        # 内置文件缺失时直接提示，不能悄悄打开历史里的私人曲谱。
+        app.path.set(SAMPLE)
+        root.after(0, app.preview, 10)
     root.mainloop()
     return 0
 
 
 if __name__ == "__main__":
+    pa.cli_common.configure_utf8()
     sys.exit(main())

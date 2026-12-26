@@ -23,6 +23,11 @@ CHORD = os.path.join(ROOT, "songs", "example.txt")
 FRET = os.path.join(ROOT, "songs", "fret_example.txt")
 
 
+def calibration():
+    # 一页合成坐标即可覆盖跨页映射，测试不依赖用户的校准或真实显示器。
+    return {"pages": {"1": {"pos": [[i, i + 1] for i in range(6)]}}}
+
+
 def log_text(app):
     app._drain_log()
     return app.logbox.get("1.0", "end")
@@ -63,7 +68,13 @@ def check_window_progress(root, app):
 
 
 def check_songs(app, tmp, store):
-    assert PIANO in app.combo["values"]
+    assert app.path.get() == PIANO
+    select_mode(app, "chord")
+    assert app.path.get() == CHORD
+    select_mode(app, "fret")
+    assert app.path.get() == FRET
+    select_mode(app, "keys")
+    assert app.path.get() == PIANO
     for path in (PIANO, MIDI):
         with mock.patch.object(gui.filedialog, "askopenfilename", return_value=path):
             app.browse()
@@ -79,8 +90,9 @@ def check_songs(app, tmp, store):
     assert MIDI in app.combo["values"] and CHORD in app.combo["values"]
     assert PIANO not in app.combo["values"] and FRET not in app.combo["values"]
     app.path.set(CHORD)
-    app.preview()
+    app.preview_btn.invoke()
     assert "下扫" in log_text(app)
+    assert "已校准 0/6" in log_text(app) and "还没校准" in log_text(app)
     assert app.combo["values"].count(CHORD) == 1 and pa.load_recent_scores(store)[0] == CHORD
 
     custom = tmp / "品格谱.TXT"
@@ -152,6 +164,61 @@ def check_export(app, tmp):
     print("导出按钮、模式与格式提示、取消、错误处理和文件回读 OK")
 
 
+def check_calibration(app):
+    select_mode(app, "chord")
+    app.path.set(CHORD)
+    app.page.set(2)
+    data = calibration()
+    with mock.patch.object(ga, "load_chords", return_value=data), \
+            mock.patch.object(ga, "screen_size", return_value=[1920, 1080]), \
+            mock.patch.object(gui, "messagebox") as messages, \
+            mock.patch.object(gui.threading, "Thread") as worker:
+        app.preview_btn.invoke()
+        summary = "当前第 2 页已校准 0/6 个扇区，跨页可用名称共 24 个"
+        assert summary in log_text(app)
+        app.diagnose()
+        assert log_text(app).count(summary) == 2
+        app.page.set(1)
+        app.diagnose()
+        assert "当前第 1 页已校准 6/6 个扇区" in log_text(app)
+        data["screen"] = [1280, 720]
+        data["pages"]["1"]["pos"][1] = [0, 1]
+        app.preview_btn.invoke()
+        assert not messages.mock_calls, "试听不应要求校准或确认"
+        messages.askyesno.return_value = False
+        app.start_btn.invoke()
+        messages.askyesno.assert_called_once()
+        detail = messages.askyesno.call_args.args[1]
+        assert "1920×1080" in detail and "1280×720" in detail and "坐标重复" in detail
+        assert messages.askyesno.call_args.kwargs["default"] == "no"
+        assert not app.playing
+        worker.assert_not_called()
+
+        messages.askyesno.return_value = True
+        cfg = app._config(CHORD, "chord", ga.read_sheet(CHORD))
+        assert app._check_calibration(cfg)
+        assert cfg["coords"]["G"] == [0, 1]
+
+        data["pages"].clear()
+        app.start_btn.invoke()
+        assert "校准本页" in messages.showwarning.call_args.args[1]
+        data["pages"]["1"] = {"pos": [[1, 2], None]}
+        assert "已校准 1/6" in gui.calibration_summary(data, "1", "chord")
+        app.start_btn.invoke()
+        assert "缺少坐标" in messages.showwarning.call_args.args[0]
+        worker.assert_not_called()
+        assert not app.playing
+
+    with mock.patch.object(ga, "load_chords", side_effect=ValueError("校准文件格式错误")), \
+            mock.patch.object(gui, "messagebox") as messages:
+        app.preview_btn.invoke()
+        assert "仅试听无需校准" in log_text(app)
+        app.start_btn.invoke()
+        messages.showerror.assert_called_once()
+        assert not app.playing
+    print("本页校准计数、跨页复用、分辨率及重复坐标警告、取消和缺失校准保护 OK")
+
+
 def check_player(app, store):
     def simulate(events, speed, stop_evt, *args, **kwargs):
         assert threading.current_thread() is not threading.main_thread()
@@ -161,7 +228,8 @@ def check_player(app, store):
 
     with mock.patch.object(pa, "start_panic"), mock.patch.object(gui.ui, "check_playback_window"), \
             mock.patch.object(gui.gk, "Sender") as keys, mock.patch.object(pa, "play") as play, \
-            mock.patch.object(ga, "GuitarSender") as wheel, mock.patch.object(ga, "send_mouse"):
+            mock.patch.object(ga, "GuitarSender") as wheel, mock.patch.object(ga, "send_mouse"), \
+            mock.patch.object(ga, "load_chords", return_value=calibration()) as load:
         def simulate_keys(events, speed, humanize, stop_evt, *args, **kwargs):
             simulate(events, speed, stop_evt, *args, **kwargs)
 
@@ -184,6 +252,7 @@ def check_player(app, store):
         keys.return_value.release_all.assert_called_once()
         play.assert_called_once()
         assert wheel.return_value.play_events.call_count == 2
+        assert load.call_count == 2, "每轮只校验和使用同一份坐标，钢琴键模式不读校准文件"
 
         app.countdown.set(5)
         app.start_btn.invoke()
@@ -222,12 +291,14 @@ def main():
     root.withdraw()
     try:
         with tempfile.TemporaryDirectory(dir=HERE) as tmp, mock.patch.object(gui, "messagebox"), \
+                mock.patch.object(ga, "CHORDS_FILE", str(Path(tmp, "chords.json"))), \
                 mock.patch.object(pa, "default_state_dir", side_effect=AssertionError("不应使用真实目录")):
             store = str(Path(tmp, "guitar_recent.json"))
             app = gui.App(root, recent_path=store)
             check_window_progress(root, app)
             check_songs(app, Path(tmp), store)
             check_export(app, Path(tmp))
+            check_calibration(app)
             check_player(app, store)
     finally:
         root.destroy()

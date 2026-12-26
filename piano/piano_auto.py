@@ -43,6 +43,11 @@ import threading
 import time
 from functools import lru_cache
 
+if __package__:
+    from . import cli_common
+else:
+    import cli_common
+
 
 def format_duration(seconds: float) -> str:
     """以整秒显示时长，分钟累计，不在一小时处归零。"""
@@ -775,28 +780,29 @@ def scheduled_events(events, speed, stop_evt, guard=None, humanize=0.0, on_progr
         _notify_progress(on_progress, 0.0, total)
     t0 = time.perf_counter()
     next_tick = t0 + 0.1
-    for i, event in enumerate(events):
+    for event in events:
         if stop_evt.is_set():
             return
-        if on_progress is None and guard is not None and i % 16 == 0:
-            guard()
         jitter = random.uniform(-humanize, humanize) if humanize else 0.0
         target = t0 + event[0] / speed + jitter
-        if on_progress is not None:
-            # 长休止也要刷新和响应停止。以起点计时，避免回调耗时逐次累积。
-            while next_tick < target:
-                _sleep_until(next_tick)
-                if stop_evt.is_set():
-                    return
-                now = time.perf_counter()
-                _notify_progress(on_progress, now - t0, total)
-                next_tick = max(next_tick, now) + 0.1
-        _sleep_until(target)
-        if on_progress is not None:
+        # CLI 和 GUI 在长休止中都响应停止，按绝对时间计时以免累积误差。
+        while next_tick < target:
+            _sleep_until(next_tick)
             if stop_evt.is_set():
                 return
-            if guard is not None:
-                guard()
+            now = time.perf_counter()
+            if on_progress is not None:
+                _notify_progress(on_progress, now - t0, total)
+                if stop_evt.is_set():
+                    return
+            next_tick = max(next_tick, now) + 0.1
+        _sleep_until(target)
+        if stop_evt.is_set():
+            return
+        if guard is not None:
+            guard()
+            if stop_evt.is_set():
+                return
         yield event
     if on_progress is not None and not stop_evt.is_set():
         _notify_progress(on_progress, total, total)
@@ -814,6 +820,8 @@ def play(actions, speed, humanize, stop_evt, sender, guard=None, loop=False, on_
                     for m in ("shift", "ctrl"):
                         sender.mod_off(m)
                 sender.mod_on(mod)
+                if stop_evt.is_set():
+                    return
                 sender.key_down(letter)
             else:
                 sender.key_up(letter)
@@ -866,26 +874,19 @@ def run_self_test(args):
             t += 0.45
     actions = build_actions(notes, args.base, 0.10, False)
     print("试音阶：低音→高音再回来，每个音 0.45s。请把游戏窗口切到前台。")
-    stop = threading.Event()
-    start_panic(stop)
-    sender = _make_sender(args)
-    try:
-        play(actions, 1.0, 0.0, stop, sender, guard=_focus_guard(args))
-    except KeyboardInterrupt:
-        stop.set()
-    finally:
-        sender.release_all()
-    print("结束。")
+    return play_keyboard_cli(args, actions)
 
 
-def _make_sender(args):
+def _make_sender(args, hwnd=None, sender_class=None):
+    sender_class = sender_class or Sender
     if getattr(args, "post", False):
-        hwnd = find_window(args.window) if args.window else foreground_hwnd()
+        if hwnd is None:
+            hwnd = find_window(args.window) if args.window else foreground_hwnd()
         if not hwnd:
             raise RuntimeError("兼容模式找不到目标窗口：先用 --probe 看标题，再用 --window 指定")
         print(f"兼容模式（PostMessage）：窗口 0x{hwnd:X}「{_win_title(hwnd)}」")
-        return Sender(scancode=not args.no_scancode, mode="post", hwnd=hwnd)
-    return Sender(scancode=not args.no_scancode)
+        return sender_class(scancode=not args.no_scancode, mode="post", hwnd=hwnd)
+    return sender_class(scancode=not args.no_scancode)
 
 
 def _focus_guard(args):
@@ -895,9 +896,35 @@ def _focus_guard(args):
     def guard():
         title = foreground_title()
         if args.window.lower() not in title.lower():
-            raise RuntimeError(f"前台窗口变成了「{title}」，停止发送按键")
+            raise RuntimeError(f"前台窗口变成了「{title}」，已停止演奏。")
 
     return guard
+
+
+def play_keyboard_cli(args, actions, *, speed=1.0, humanize=0.0, loop=False, sender_class=None):
+    """钢琴、吉他键位和单键测试共用倒计时、急停监听和松键流程。"""
+    stop = threading.Event()
+    start_panic(stop)
+    sender = None
+    try:
+        if not cli_common.countdown(args.countdown, stop):
+            return 0
+        guard = _focus_guard(args)
+        if guard:
+            guard()
+        sender = _make_sender(args, sender_class=sender_class)
+        play(actions, speed, humanize, stop, sender, guard=guard, loop=loop)
+    except KeyboardInterrupt:
+        print("\n已中断")
+    except RuntimeError as e:
+        print(e)
+        return 1
+    finally:
+        stop.set()
+        if sender:
+            sender.release_all()
+    print("结束。")
+    return 0
 
 
 def parse_args(argv=None):
@@ -923,7 +950,7 @@ def parse_args(argv=None):
     p.add_argument("--ignore-focus", action="store_true", help="不检查前台窗口")
     p.add_argument("--dry-run", action="store_true", help="只打印时间轴，不按键")
     p.add_argument("--mapping", action="store_true", help="打印键位表")
-    p.add_argument("--self-test", action="store_true", help="试音阶")
+    p.add_argument("--self-test", action="store_true", help="实际发送按键试音阶，不能与 --dry-run 同用")
     p.add_argument("--loop", action="store_true", help="循环播放，F12 停止")
     p.add_argument("--limit", type=float, default=0.0, help="只弹开头 N 秒（试听）")
     p.add_argument("--no-scancode", action="store_true", help="用虚拟键码而不是扫描码")
@@ -931,10 +958,11 @@ def parse_args(argv=None):
                    help="兼容模式：用 PostMessage 发送窗口消息")
     p.add_argument("--probe", nargs="?", type=float, const=12.0, default=None,
                    help="诊断：打印 N 秒内前台窗口的标题/进程/管理员状态（默认 12 秒）")
-    return p.parse_args(argv)
+    return cli_common.parse_playback_args(p, argv)
 
 
 def main(argv=None):
+    cli_common.configure_utf8()
     args = parse_args(argv)
     if args.mapping:
         print_mapping(args.base)
@@ -950,8 +978,7 @@ def main(argv=None):
 
     if args.self_test:
         args.countdown = 0
-        run_self_test(args)
-        return 0
+        return run_self_test(args)
 
     if not args.song:
         print("用法：python piano_auto.py <song.mid | song.txt> [选项]")
@@ -1007,35 +1034,8 @@ def main(argv=None):
         print(f"\n按键动作 {len(actions)} 个。预览模式未发送按键。")
         return 0
 
-    print(f"\n{args.countdown:.0f} 秒后开始，请马上把游戏窗口切到前台（F12 中途停止）")
-    for i in range(int(args.countdown), 0, -1):
-        print(i, end=" ", flush=True)
-        time.sleep(1)
-    print()
-
-    if args.window and not args.ignore_focus:
-        title = foreground_title()
-        if args.window.lower() not in title.lower():
-            print(f"当前前台窗口是「{title}」，不包含「{args.window}」，已取消。")
-            return 1
-
-    stop = threading.Event()
-    start_panic(stop)
-    try:
-        sender = _make_sender(args)
-    except RuntimeError as e:
-        print(e)
-        return 1
-    try:
-        play(actions, args.speed, args.humanize, stop, sender, guard=_focus_guard(args), loop=args.loop)
-    except KeyboardInterrupt:
-        stop.set()
-    except RuntimeError as e:
-        print(e)
-    finally:
-        sender.release_all()
-    print("结束。")
-    return 0
+    print(f"\n{args.countdown:.0f} 秒后开始，请马上把游戏窗口切到前台（F12 停止）")
+    return play_keyboard_cli(args, actions, speed=args.speed, humanize=args.humanize, loop=args.loop)
 
 
 if __name__ == "__main__":

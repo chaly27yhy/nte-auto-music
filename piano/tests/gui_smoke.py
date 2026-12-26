@@ -57,6 +57,20 @@ def exercise(root, tmp):
         return app.logbox.get("1.0", "end")
 
     assert missing not in app.combo["values"]
+    assert Path(app.path.get()).name == "twinkle.txt"
+    assert not app.window_title.get()
+    with mock.patch.object(gui.messagebox, "showwarning") as warn, \
+            mock.patch.object(gui.threading, "Thread") as worker:
+        for blank, post in (("", False), ("  \t", True)):
+            app.window_title.set(blank)
+            app.post.set(post)
+            app.start_btn.invoke()
+            assert not app.playing and "扫描窗口" in warn.call_args.args[1]
+        assert warn.call_count == 2
+        worker.assert_not_called()
+    app.post.set(False)
+    assert pa.load_recent_scores(store) == [missing], "未开始演奏时不应修改历史"
+    print("启动示例、空白实弹目标拦截 OK")
     assert isinstance(app.window_combo, ttk.Combobox)
     assert not app.window_combo.instate(["readonly"])
     app.window_title.set("自定义标题")
@@ -88,8 +102,10 @@ def exercise(root, tmp):
         app.browse()
     assert app.path.get() == str(song) and app.combo["values"][0] == str(song)
     assert pa.load_recent_scores(store)[0] == str(song)
+    app.refresh_scores()
+    assert app.path.get() == str(song)
     app.path.set("scores/twinkle.txt")
-    app.preview()
+    app.preview_btn.invoke()
     root.update()
     assert "音符" in log_text() and "→ A" in log_text(), log_text()
     items = app.combo["values"]
@@ -133,10 +149,17 @@ def exercise(root, tmp):
         run_player(root, app)
         assert "不匹配" in app.status.get()
         pid.return_value = os.getpid()
-        app.window_title.set("")
+        app.window_title.set("异环")
         run_player(root, app)
         assert "游戏切到前台" in app.status.get()
-        make.assert_called_once()
+        make.assert_called_once_with(mock.ANY, hwnd=1)
+        pid.return_value = os.getpid() + 1
+        app.post.set(True)
+        with mock.patch.object(pa, "foreground_hwnd", side_effect=[11, 12]):
+            run_player(root, app)
+        assert "已切换" in app.status.get()
+        assert make.call_args.kwargs["hwnd"] == 11
+        sender.key_down.assert_called_once()
     print("假发送器播放、倒计时停止、前台保护和按钮复位 OK")
 
 

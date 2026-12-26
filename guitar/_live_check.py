@@ -109,10 +109,10 @@ class LiveSender(ga.GuitarSender):
         self._stamp(f"tap {key}")
         super()._tap(key, hold, gap)
 
-    def _switch_to(self, page):
+    def _switch_to(self, page, stop_evt):
         before = self.page
-        super()._switch_to(page)
-        self._stamp(f"switch {before}->{page}")
+        super()._switch_to(page, stop_evt)
+        self._stamp(f"switch {before}->{self.page}")
 
     def _click(self, direction):
         self._stamp("click " + direction)
@@ -152,10 +152,13 @@ def focus_game():
 
 
 def main():
+    ga.cli_common.configure_utf8()
     song = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "songs", "crosspage.txt")
     sheet = ga.read_sheet(song)
     events = ga.build_events(sheet, hover=0.05, switch_lead=args_switch_lead())
     coords = ga.coords_for(ga.load_chords(), sheet.page, sheet.mode)
+    if not coords:
+        raise SystemExit("尚未校准圆盘，请先在吉他界面点击「校准本页」。")
     focus_game()
     sender = LiveSender(coords, click_hold=0.02, page=sheet.page)
     sender.play(events, speed=1.0, countdown=2.0)

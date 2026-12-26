@@ -54,6 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "piano"))
 import piano_auto as pa  # noqa: E402  复用 F12 急停、精确定时、前台窗口检测
+import cli_common  # noqa: E402
 
 
 def _enable_dpi_awareness():
@@ -73,9 +74,12 @@ _enable_dpi_awareness()
 
 
 def resolve_chords_file():
-    """校准只写 EXE 旁或用户目录，不写 PyInstaller 的 _internal。"""
+    """源码优先读取本机副本，便携版只使用 EXE 旁的配置或用户目录。"""
     folder = os.path.join(pa.app_root(), "guitar")
     portable = os.path.join(folder, "chords.json")
+    local = os.path.join(folder, "chords.local.json")
+    if not getattr(sys, "frozen", False) and os.path.isfile(local):
+        portable = local
     fallback = os.path.join(pa.default_state_dir(), "chords.json")
     if not os.access(folder, os.W_OK):
         return fallback
@@ -466,7 +470,17 @@ def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None):
 # 二、和弦坐标（校准结果）
 # ============================================================
 
+def _pixel_pair(value):
+    return isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
+
+
+def _validate_screen(screen):
+    if screen is not None and (not _pixel_pair(screen) or min(screen) <= 0):
+        raise ValueError(f"校准文件的屏幕分辨率无效：{CHORDS_FILE}")
+
+
 def load_chords():
+    """只读取实际校准文件。首次运行或删除后保持空页，不自动套用示例。"""
     if not os.path.isfile(CHORDS_FILE):
         return {"pages": {}}
     with open(CHORDS_FILE, encoding="utf-8-sig") as f:
@@ -474,26 +488,28 @@ def load_chords():
     if not isinstance(data, dict) or not isinstance(data.get("pages", {}), dict):
         raise ValueError(f"校准文件格式错误：{CHORDS_FILE}")
     data.setdefault("pages", {})
+    _validate_screen(data.get("screen"))
 
     # 旧格式 {页码: {名字: [x,y]}} -> 新格式 {页码: {"names": [...], "pos": [[x,y] x6]}}
     for key, val in list(data["pages"].items()):
         if not isinstance(val, dict):
             raise ValueError(f"校准文件第 {key} 页格式错误：{CHORDS_FILE}")
-        if "pos" in val:
-            val.setdefault("names", [])
-            continue
-        names = list(val.keys())
-        pos = [None] * 6
-        for name, xy in val.items():
-            idx = known_slot(name)
-            if idx is not None and pos[idx] is None:
-                pos[idx] = xy
-            else:
-                for i in range(6):
-                    if pos[i] is None:
-                        pos[i] = xy
+        if "pos" not in val:
+            pos = [None] * len(WHEEL_ORDER)
+            for name, xy in val.items():
+                idx = known_slot(name)
+                if idx is None or pos[idx] is not None:
+                    if None not in pos:
                         break
-        data["pages"][key] = {"names": names, "pos": pos}
+                    idx = pos.index(None)
+                pos[idx] = xy
+            val = data["pages"][key] = {"names": list(val), "pos": pos}
+        val.setdefault("names", [])
+        _validate_screen(val.get("screen"))
+        slots = val["pos"]
+        if (not isinstance(slots, list) or len(slots) > len(WHEEL_ORDER)
+                or any(xy is not None and not _pixel_pair(xy) for xy in slots)):
+            raise ValueError(f"校准文件第 {key} 页坐标无效：{CHORDS_FILE}")
     return data
 
 
@@ -501,9 +517,15 @@ def save_chords(data):
     global CHORDS_FILE
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fallback = os.path.join(pa.default_state_dir(), "chords.json")
-    if CHORDS_FILE != fallback:
+    target = CHORDS_FILE
+    # 旧源码配置仍可读取。首次保存时写入已忽略的副本，保留受版本控制的空页。
+    folder = os.path.join(pa.app_root(), "guitar")
+    if not getattr(sys, "frozen", False) and target == os.path.join(folder, "chords.json"):
+        target = os.path.join(folder, "chords.local.json")
+    if target != fallback:
         try:
-            pa.write_text_atomic(CHORDS_FILE, text)
+            pa.write_text_atomic(target, text)
+            CHORDS_FILE = target
             return
         except OSError:
             # 探测后权限也可能变化，只有成功写入后才切换读取路径。
@@ -520,30 +542,68 @@ def page_slots(data, page):
     return entry.get("pos")
 
 
-def coords_for(data, page, mode="chord"):
+def calibrated_pages(data):
+    return [p for p in data.get("pages", {}) if any(page_slots(data, p) or ())]
+
+
+def _coordinate_sources(data, page, requested):
+    """让实弹和校准警告使用同一套跨页回退规则。"""
+    pages = calibrated_pages(data)
+    if not pages:
+        return {}
+    fallback = str(page) if str(page) in pages else pages[0]
+    return {str(p): str(p) if str(p) in pages else fallback for p in requested}
+
+
+def coords_for(data, page, mode="chord", warn=print):
     """模式 -> {名字: (x, y)}。
 
     圆盘 6 个扇区的位置和页码、模式都无关（换页只是换名字表），
     所以拿任意一页校准好的坐标，就能给所有页的名字定位：
     跨页谱子里同一个 coords 字典要能同时查到第 1 页和第 2 页的和弦。
     """
-    slots = page_slots(data, page)
-    if slots is None:
-        pages = data.get("pages", {})
-        if not pages:
-            return {}
-        fallback = next(iter(pages))
-        slots = page_slots(data, fallback)
-        print(f"注意：第 {page} 页还没校准，先用第 {fallback} 页的坐标兜底（位置可能不对）。")
-
     table = FRET_PAGES if mode == "fret" else CHORD_PAGES
+    sources = _coordinate_sources(data, page, table)
+    source = sources.get(str(page))
+    if source and str(page) != source and warn:
+        warn(f"注意：第 {page} 页还没校准，先用第 {source} 页的坐标兜底（位置可能不对）。")
     merged = {}
-    for pkey in table:
-        pos = page_slots(data, pkey) or slots
-        for i, name in enumerate(table[pkey]):
-            if i < len(pos) and pos[i]:
-                merged.setdefault(name, pos[i])
+    for pkey, source in sources.items():
+        for name, xy in zip(table[pkey], page_slots(data, source)):
+            if xy:
+                merged.setdefault(name, xy)
     return merged
+
+
+def screen_size():
+    return [USER32.GetSystemMetrics(0), USER32.GetSystemMetrics(1)]
+
+
+def duplicate_slots(slots):
+    """不同页共用扇区很正常，只比较同一页内的原始坐标。"""
+    seen = {}
+    for i, xy in enumerate(slots):
+        if xy is None:
+            continue
+        key = tuple(xy)
+        if key in seen:
+            yield seen[key], i
+        else:
+            seen[key] = i
+
+
+def calibration_warnings(data, page, used_pages):
+    warnings = []
+    current = screen_size()
+    sources = _coordinate_sources(data, page, used_pages)
+    for source in sorted(set(sources.values())):
+        saved = data["pages"][source].get("screen") or data.get("screen")
+        if saved and current != saved:
+            warnings.append(f"当前屏幕分辨率 {current[0]}×{current[1]} 与第 {source} 页校准时的 "
+                            f"{saved[0]}×{saved[1]} 不一致。")
+        for a, b in duplicate_slots(page_slots(data, source)):
+            warnings.append(f"第 {source} 页「{WHEEL_ORDER[a]}」和「{WHEEL_ORDER[b]}」坐标重复。")
+    return warnings
 
 
 def _beep(freq=880, ms=120):
@@ -584,23 +644,16 @@ def calibrate(page, names=None, mode="chord"):
         entry["pos"][i] = [x, y]
         print(f"  [OK] 「{name}」= ({x}, {y})")
         time.sleep(0.8)
-    data["screen"] = [USER32.GetSystemMetrics(0), USER32.GetSystemMetrics(1)]
+    # 旧文件只记录最近一次校准的分辨率。重校一页时保留其他页原有的尺寸。
+    if data.get("screen"):
+        for saved_page in data["pages"].values():
+            saved_page.setdefault("screen", data["screen"])
+    entry["screen"] = data["screen"] = screen_size()
     save_chords(data)
 
-    # 同一个坐标被两个名字用了，多半是移动鼠标时游戏没在前台
-    seen = {}
-    dup = []
-    for i, name in enumerate(names):
-        pos = entry["pos"][i] if i < len(entry["pos"]) else None
-        if not pos:
-            continue
-        key = tuple(pos)
-        if key in seen:
-            dup.append((name, seen[key]))
-        seen[key] = name
     print(f"\n已保存到 {CHORDS_FILE}（屏幕 {data['screen'][0]}x{data['screen'][1]}）")
-    for a, b in dup:
-            print(f"警告：「{a}」和「{b}」坐标相同，建议重新校准这两个扇区。")
+    for a, b in duplicate_slots(entry["pos"]):
+        print(f"警告：「{WHEEL_ORDER[a]}」和「{WHEEL_ORDER[b]}」坐标重复，建议重新校准。")
     print("提示：换分辨率/窗口大小需要重新校准；建议用窗口化或无边框窗口校准。")
 
 
@@ -616,7 +669,7 @@ def _print_table(mode, page=None):
 
 def print_mapping(page=None, mode="chord"):
     data = load_chords()
-    if not data["pages"]:
+    if not calibrated_pages(data):
         print("还没有校准坐标。下面是游戏里的圆盘布局，校准前先对照一下：")
         _print_table(mode, page)
         if getattr(sys, "frozen", False):
@@ -626,7 +679,7 @@ def print_mapping(page=None, mode="chord"):
         print("（两种模式共用坐标，校准一次即可。）")
         return
     if data.get("screen"):
-        print(f"校准时的屏幕：{data['screen'][0]}x{data['screen'][1]}")
+        print(f"最近一次校准的屏幕：{data['screen'][0]}x{data['screen'][1]}")
     print(f"\n圆盘布局（{MODE_NAMES.get(mode, mode)}模式，扇区按 上→右上→右下→下→左下→左上）：")
     _print_table(mode, page)
     print("\n已校准坐标：")
@@ -656,19 +709,23 @@ class GuitarSender:
         down, up = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if direction == "up"
                     else (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP))
         send_mouse(down)
-        time.sleep(self.click_hold)
-        send_mouse(up)
+        try:
+            time.sleep(self.click_hold)
+        finally:
+            send_mouse(up)
 
     def _tap(self, key, hold=0.05, gap=0.14):
         """按一下键盘（R/T 翻页）。"""
         if self._kb is None:
             self._kb = pa.Sender()
         self._kb.key_down(key)
-        time.sleep(hold)
-        self._kb.key_up(key)
+        try:
+            time.sleep(hold)
+        finally:
+            self._kb.key_up(key)
         time.sleep(gap)
 
-    def _switch_to(self, page):
+    def _switch_to(self, page, stop_evt):
         """当前页 -> 目标页：往前按 T，往回按 R，差几页就按几次。"""
         target = int(page)
         if self.page is None:
@@ -679,8 +736,10 @@ class GuitarSender:
             return
         key = "T" if steps > 0 else "R"
         for _ in range(abs(steps)):
+            if stop_evt.is_set():
+                return
             self._tap(key)
-        self.page = target
+            self.page += 1 if steps > 0 else -1
 
     def play_events(self, events, speed, stop_evt, guard=None, on_progress=None):
         for _t, kind, val in pa.scheduled_events(
@@ -691,7 +750,7 @@ class GuitarSender:
                     raise RuntimeError(f"和弦「{val}」没有校准坐标，先运行 --calibrate")
                 set_cursor(*pos)
             elif kind == "switch":
-                self._switch_to(val)
+                self._switch_to(val, stop_evt)
             else:
                 self._click("down" if kind == "down" else "up")
 
@@ -774,6 +833,7 @@ D:4
 
 
 def main(argv=None):
+    cli_common.configure_utf8()
     ap = argparse.ArgumentParser(description="异环吉他自动弹奏（和弦 / 品格圆盘）")
     ap.add_argument("song", nargs="?", help="圆盘谱 .txt 或用于配和弦的 MIDI")
     ap.add_argument("--pattern", help="覆盖谱子里的 pattern，如 D-DU-UDU")
@@ -798,7 +858,7 @@ def main(argv=None):
     ap.add_argument("--to-sheet", metavar="PATH",
                     help="把 MIDI 自动配出的和弦保存成曲谱文本（也可只看不弹）")
     ap.add_argument("--self-test", action="store_true", help="跑内置逻辑自测")
-    args = ap.parse_args(argv)
+    args = cli_common.parse_playback_args(ap, argv)
 
     if args.self_test:
         return 0 if self_test() else 1
@@ -821,19 +881,21 @@ def main(argv=None):
         if args.click_test not in coords:
             print(f"「{args.click_test}」不在这页的名字表里。已校准的名字：{', '.join(coords)}")
             return 1
-        print(f"3 秒后选中「{args.click_test}」并下扫一次…")
-        for i in (3, 2, 1):
-            print(i, end=" ", flush=True)
-            _beep(440, 60)
-            time.sleep(1)
-        print()
+        print(f"3 秒后选中「{args.click_test}」并下扫一次（F12 停止）")
+        stop = threading.Event()
+        pa.start_panic(stop)
         try:
-            set_cursor(*coords[args.click_test])
-            time.sleep(0.2)
-            GuitarSender(coords)._click("down")
+            if not cli_common.countdown(3, stop, _beep):
+                return 0
+            events = [(0, "move", args.click_test), (0.2, "down", args.click_test)]
+            GuitarSender(coords).play_events(events, 1.0, stop, guard=pa._focus_guard(args))
+            if stop.is_set():
+                return 0
         except RuntimeError as e:
             print(f"失败：{e}")
             return 1
+        finally:
+            stop.set()
         print("完成。游戏里有声音就说明鼠标链路没问题。")
         return 0
 
@@ -899,32 +961,15 @@ def main(argv=None):
         print(f"先运行：python guitar_auto.py --calibrate {sheet.page} --mode {sheet.mode}")
         return 1
 
-    print(f"\n{args.countdown:.0f} 秒后开始，请把游戏窗口切到前台（F12 中途停止）")
-    for i in range(int(args.countdown), 0, -1):
-        print(i, end=" ", flush=True)
-        time.sleep(1)
-    print()
-
-    if args.window and not args.ignore_focus:
-        title = pa.foreground_title()
-        if args.window.lower() not in title.lower():
-            print(f"当前前台窗口是「{title}」，不包含「{args.window}」，已取消。")
-            return 1
-
+    print(f"\n{args.countdown:.0f} 秒后开始，请把游戏窗口切到前台（F12 停止）")
     stop = threading.Event()
     pa.start_panic(stop)
-    sender = GuitarSender(coords, click_hold=args.click_hold, page=sheet.page or "1")
-    guard = None
-    if args.window and not args.ignore_focus:
-        window = args.window.lower()
-
-        def guard():
-            title = pa.foreground_title()
-            if window not in title.lower():
-                raise RuntimeError(f"前台窗口变成了「{title}」，已停止（F12 或 --ignore-focus 可关闭此检查）")
-
     try:
-        while True:
+        if not cli_common.countdown(args.countdown, stop):
+            return 0
+        guard = pa._focus_guard(args)
+        sender = GuitarSender(coords, click_hold=args.click_hold, page=sheet.page or "1")
+        while not stop.is_set():
             sender.play_events(events, args.speed, stop, guard=guard)
             if not args.loop or stop.is_set():
                 break
@@ -934,15 +979,9 @@ def main(argv=None):
         print(f"\n{e}")
         return 1
     except KeyboardInterrupt:
-        stop.set()
         print("\n已中断")
     finally:
-        for _ in range(2):  # 保险：松开鼠标
-            try:
-                send_mouse(MOUSEEVENTF_LEFTUP)
-                send_mouse(MOUSEEVENTF_RIGHTUP)
-            except Exception:
-                break
+        stop.set()
     print("结束。")
     return 0
 
