@@ -32,7 +32,6 @@ class Overlay:
         try:
             win.withdraw()
             win.overrideredirect(True)
-            win.attributes("-topmost", True)
             win.attributes("-alpha", 0.96)
             bg = "#132c40"
             win.configure(bg=bg, padx=16, pady=10)
@@ -53,26 +52,24 @@ class Overlay:
             u.SetWindowPos.argtypes = (wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_int, ctypes.c_int, wt.UINT)
             u.SetWindowPos.restype = wt.BOOL
-            u.ShowWindow.argtypes = (wt.HWND, ctypes.c_int)
-            u.ShowWindow.restype = wt.BOOL
             hwnd = self.hwnd = u.GetAncestor(win.winfo_id(), 2)  # GA_ROOT，实际顶层窗口
             style = u.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
             # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
             u.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80 | 0x20)
             if not u.GetWindowLongW(hwnd, -20) & 0x08000000:
                 raise RuntimeError("无法创建不抢焦点的校准提示。")
-            # 使用 SW_SHOWNOACTIVATE 替代 deiconify()，避免在空桌面或无焦点环境下被系统激活。
-            self.position(rect)
-            u.ShowWindow(hwnd, 4)
+            # 在设置 WS_EX_NOACTIVATE 后再以 SWP_SHOWWINDOW | SWP_NOACTIVATE 置顶并显示，避免抢焦点。
+            self.position(rect, show=True)
             win.update_idletasks()
         except Exception:
             win.destroy()
             raise
 
-    def position(self, rect):
+    def position(self, rect, show=False):
         x, y = rect[:2] if rect else (0, 0)
-        # 支持副屏的负坐标，SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED。
-        if not ga.USER32.SetWindowPos(self.hwnd, -1, x + 20, y + 20, 0, 0, 0x31):
+        # 支持副屏的负坐标；SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED [| SWP_SHOWWINDOW]。
+        flags = 0x71 if show else 0x31
+        if not ga.USER32.SetWindowPos(self.hwnd, wt.HWND(-1), x + 20, y + 20, 0, 0, flags):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def show(self, title, hint):

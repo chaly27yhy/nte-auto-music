@@ -408,8 +408,10 @@ class PanelTests(unittest.TestCase):
 class OverlayTests(unittest.TestCase):
     def test_native_overlay_style_and_cleanup(self):
         root = tk.Tk()
-        root.withdraw()
+        root.geometry("200x100+40+40")
+        root.update()
         self.addCleanup(root.destroy)
+        before = pa.foreground_hwnd()
         overlay = wc.Overlay(root, (0, 0, 1920, 1080))
         try:
             overlay.show("校准验证", "F8 记录")
@@ -417,7 +419,10 @@ class OverlayTests(unittest.TestCase):
             style = ga.USER32.GetWindowLongW(overlay.hwnd, -20)
             self.assertTrue(style & 0x08000000)  # WS_EX_NOACTIVATE
             self.assertTrue(style & 0x00000008)  # WS_EX_TOPMOST
+            self.assertTrue(bool(ga.USER32.IsWindowVisible(overlay.hwnd)))
             self.assertNotEqual(pa.foreground_hwnd(), overlay.hwnd)
+            if before:
+                self.assertEqual(pa.foreground_hwnd(), before)
         finally:
             overlay.close()
         self.assertFalse(root.winfo_children())
