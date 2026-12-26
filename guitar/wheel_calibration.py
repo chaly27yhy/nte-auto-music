@@ -53,15 +53,18 @@ class Overlay:
             u.SetWindowPos.argtypes = (wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                        ctypes.c_int, ctypes.c_int, wt.UINT)
             u.SetWindowPos.restype = wt.BOOL
+            u.ShowWindow.argtypes = (wt.HWND, ctypes.c_int)
+            u.ShowWindow.restype = wt.BOOL
             hwnd = self.hwnd = u.GetAncestor(win.winfo_id(), 2)  # GA_ROOT，实际顶层窗口
             style = u.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
             # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
             u.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x80 | 0x20)
             if not u.GetWindowLongW(hwnd, -20) & 0x08000000:
                 raise RuntimeError("无法创建不抢焦点的校准提示。")
-            win.deiconify()
-            win.update_idletasks()
+            # 使用 SW_SHOWNOACTIVATE 替代 deiconify()，避免在空桌面或无焦点环境下被系统激活。
             self.position(rect)
+            u.ShowWindow(hwnd, 4)
+            win.update_idletasks()
         except Exception:
             win.destroy()
             raise
