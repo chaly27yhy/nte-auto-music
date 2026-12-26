@@ -1,0 +1,371 @@
+# -*- coding: utf-8 -*-
+"""《异环》钢琴自动弹奏界面。运行 python gui.py 或双击「启动界面.bat」。"""
+
+import argparse
+import contextlib
+import io
+import math
+import os
+import sys
+import threading
+import traceback
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from typing import Optional
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import piano_auto as pa  # noqa: E402
+import gui_common as ui  # noqa: E402
+
+
+def score_files():
+    d = os.path.join(HERE, "scores")
+    if not os.path.isdir(d):
+        return []
+    names = sorted(n for n in os.listdir(d) if n.lower().endswith((".txt", ".mid", ".midi")))
+    return [os.path.join("scores", n) for n in names]
+
+
+class App:
+    def __init__(self, root: tk.Tk, recent_path=None):
+        self.root = root
+        self.recent_path = recent_path or os.path.join(pa.default_state_dir(), "piano_recent.json")
+        self.stop_evt = threading.Event()
+        self.playing = False
+        self.closing = False
+
+        self.path = tk.StringVar()
+        self.base = tk.IntVar(value=48)
+        self.speed = tk.DoubleVar(value=1.0)
+        self.hold = tk.DoubleVar(value=0.08)
+        self.countdown = tk.IntVar(value=3)
+        self.window_title = tk.StringVar(value="")
+        self.sustain = tk.BooleanVar(value=False)
+        self.humanize = tk.DoubleVar(value=0.0)
+        self.post = tk.BooleanVar(value=False)
+        self.auto_base = tk.BooleanVar(value=True)
+        self.melody = tk.BooleanVar(value=False)
+
+        root.title("钢琴自动弹奏 · NTE")
+
+        pad = {"padx": 8, "pady": 6}
+        frm = ttk.Frame(root)
+        frm.pack(fill="both", expand=True, padx=10, pady=8)
+
+        # 第一行：曲目
+        row = ttk.Frame(frm)
+        row.pack(fill="x", **pad)
+        ttk.Label(row, text="曲谱文件").pack(side="left")
+        self.combo = ttk.Combobox(row, textvariable=self.path, width=38,
+                                  postcommand=self.refresh_scores)
+        self.combo.pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(row, text="浏览…", command=self.browse).pack(side="left")
+        self.refresh_scores()
+
+        # 第二行：参数
+        row = ttk.Frame(frm)
+        row.pack(fill="x", **pad)
+        ttk.Label(row, text="低音 1").pack(side="left")
+        ttk.Spinbox(row, from_=36, to=72, textvariable=self.base, width=5).pack(side="left", padx=(2, 10))
+        ttk.Label(row, text="MIDI 音高（48 = C3）").pack(side="left", padx=(0, 10))
+
+        ttk.Label(row, text="速度").pack(side="left")
+        ttk.Spinbox(row, from_=0.25, to=4.0, increment=0.05, textvariable=self.speed, width=6).pack(side="left", padx=(2, 10))
+
+        ttk.Label(row, text="按键时长").pack(side="left")
+        ttk.Spinbox(row, from_=0.02, to=4.0, increment=0.02, textvariable=self.hold, width=6).pack(side="left", padx=(2, 10))
+
+        ttk.Label(row, text="倒计时").pack(side="left")
+        ttk.Spinbox(row, from_=0, to=30, textvariable=self.countdown, width=5).pack(side="left")
+
+        # 窗口标题和选项分行显示，窄窗口下仍可编辑长标题。
+        row = ttk.Frame(frm)
+        row.pack(fill="x", **pad)
+        ttk.Label(row, text="前台窗口含（可选）").pack(side="left")
+        self.window_combo = ttk.Combobox(row, textvariable=self.window_title, width=24)
+        self.window_combo.pack(side="left", fill="x", expand=True, padx=6)
+        self.scan_btn = ttk.Button(row, text="扫描窗口", command=self.scan_windows)
+        self.scan_btn.pack(side="left")
+
+        row = ttk.Frame(frm)
+        row.pack(fill="x", **pad)
+        ttk.Checkbutton(row, text="长音按实际时长", variable=self.sustain).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(row, text="兼容模式(PostMessage)", variable=self.post).pack(side="left")
+        ttk.Checkbutton(row, text="MIDI 自动选音域", variable=self.auto_base).pack(side="left", padx=8)
+        ttk.Checkbutton(row, text="只弹旋律(伴奏太厚时)", variable=self.melody).pack(side="left")
+
+        # 操作按钮
+        row = ttk.Frame(frm)
+        row.pack(fill="x", **pad)
+        self.start_btn = ttk.Button(row, text="▶ 开始弹奏", command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(row, text="■ 停止 (F12)", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=6)
+        ttk.Button(row, text="试听（不按键）", command=self.preview).pack(side="left")
+        ttk.Button(row, text="键位表", command=self.show_mapping).pack(side="left", padx=6)
+        ttk.Button(row, text="诊断窗口", command=self.diagnose).pack(side="left")
+
+        # 日志
+        self.logbox = tk.Text(frm, height=14, wrap="word", state="disabled")
+        sb = ttk.Scrollbar(frm, command=self.logbox.yview)
+        self.logbox.configure(yscrollcommand=sb.set)
+        self.logbox.pack(side="left", fill="both", expand=True, pady=(10, 0))
+        sb.pack(side="left", fill="y", pady=(10, 0))
+
+        self.status = tk.StringVar(value="就绪。点击「开始弹奏」后，在倒计时内切到游戏窗口。")
+        self.progress, self.time_label = ui.progress_row(root, frm, self.status)
+        ui.fit_controls(root, self.logbox, 680, 500)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ---------- 小工具 ----------
+    def log(self, msg: str):
+        if self.closing:
+            return
+
+        def append():
+            self.logbox.configure(state="normal")
+            self.logbox.insert("end", msg + "\n")
+            self.logbox.see("end")
+            self.logbox.configure(state="disabled")
+        self.root.after(0, append)
+
+    def set_status(self, msg: str):
+        self.root.after(0, lambda: self.status.set(msg))
+
+    def refresh_scores(self):
+        recent = pa.load_recent_scores(self.recent_path)
+        items = ui.score_choices(HERE, recent, score_files())
+        self.combo.configure(values=items)
+        if not self.path.get() and items:
+            self.path.set(items[0])
+
+    def _remember(self, path):
+        try:
+            pa.record_recent_score(self.recent_path, path)
+        except (OSError, ValueError) as exc:
+            self.log(f"无法保存最近曲谱：{exc}")
+        else:
+            self.refresh_scores()
+
+    def scan_windows(self):
+        titles = pa.list_visible_windows()
+        self.window_combo.configure(values=titles)
+        self.log(f"扫描窗口：找到 {len(titles)} 个可见窗口标题。")
+
+    def _set_progress(self, elapsed, total):
+        ui.set_progress(self.progress, self.time_label, elapsed, total)
+
+    def _on_progress(self, elapsed, total):
+        if not self.closing:
+            self.root.after(0, self._set_progress, elapsed, total)
+
+    def pick(self) -> Optional[str]:
+        p = self.path.get().strip()
+        if not p:
+            messagebox.showinfo("提示", "请选择 .mid、.midi 或 .txt 曲谱文件。")
+            return None
+        p = os.path.expanduser(p)
+        if not os.path.isabs(p):
+            p = os.path.join(HERE, p)
+        if not os.path.isfile(p):
+            messagebox.showerror("找不到文件", p)
+            return None
+        return p
+
+    def load(self):
+        p = self.pick()
+        if not p:
+            return None
+        try:
+            if p.lower().endswith((".mid", ".midi")):
+                timeline, base = pa.read_midi(p), self.base.get()
+            else:
+                timeline, base = pa.read_score(p, self.base.get())
+        except Exception as e:
+            messagebox.showerror("读取谱子失败", str(e))
+            return None
+        if not timeline:
+            messagebox.showinfo("提示", "谱子里没有音符。")
+            return None
+        return p, timeline, base
+
+    def _effective_base(self, p, timeline, base):
+        """勾了「MIDI 自动选音域」时，在几个八度里挑折叠最少的 base"""
+        if self.auto_base.get() and p.lower().endswith((".mid", ".midi")):
+            nb = pa.best_base(timeline, base)
+            if nb != base:
+                self.log(f"自动选音域：低音 1 = {pa.midi_name(nb)}（{nb}）")
+            return nb
+        return base
+
+    def _prepare(self, p, timeline, base):
+        """统一处理：自动选音域 + 只弹旋律"""
+        base = self._effective_base(p, timeline, base)
+        if self.melody.get():
+            before = len(timeline)
+            timeline = pa.thin_chords(timeline, 1)
+            if len(timeline) != before:
+                self.log(f"只弹旋律：{before} → {len(timeline)} 个音符")
+        return timeline, base
+
+    # ---------- 按钮 ----------
+    def browse(self):
+        p = filedialog.askopenfilename(
+            title="选择 MIDI 或简谱",
+            initialdir=os.path.join(HERE, "scores"),
+            filetypes=[("曲谱", "*.mid *.midi *.txt"), ("所有文件", "*.*")],
+        )
+        if p:
+            self.path.set(p)
+            self._remember(p)
+
+    def preview(self):
+        got = self.load()
+        if not got:
+            return
+        p, timeline, base = got
+        timeline, base = self._prepare(p, timeline, base)
+        self._remember(p)
+        if not self.playing:
+            try:
+                speed = self.speed.get()
+                actions = pa.build_actions(timeline, base, self.hold.get(), self.sustain.get())
+                if speed <= 0 or not math.isfinite(speed):
+                    raise ValueError
+                self._set_progress(0.0, actions[-1][0] / speed)
+            except (tk.TclError, ValueError):
+                self._set_progress(0.0, 0.0)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
+            total = max(t + d for t, d, m in timeline)
+            pa.show(timeline, base, limit=25)
+        self.log(f"—— 试听：{os.path.basename(p)} ——")
+        self.log(f"音符 {len(timeline)} 个，时长 {total:.1f}s，base={base}"
+                 + (f"，{folded} 个音超出音域，已按八度折叠" if folded else ""))
+        self.log(buf.getvalue().rstrip())
+
+    def show_mapping(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pa.print_mapping(self.base.get())
+        self.log("—— 键位表 ——")
+        self.log(buf.getvalue().rstrip())
+
+    def diagnose(self):
+        """8 秒内打印前台窗口的标题/进程/管理员状态，方便填窗口标题"""
+        self.log("—— 诊断：8 秒内切到游戏窗口 ——")
+
+        def work():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                pa.probe(8)
+            self.log(buf.getvalue().rstrip())
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def start(self):
+        if self.playing:
+            return
+        got = self.load()
+        if not got:
+            return
+        p, timeline, base = got
+        timeline, base = self._prepare(p, timeline, base)
+        # Tk 变量在主线程一次性读取，当前一轮的速度和总时长保持一致。
+        try:
+            args = argparse.Namespace(
+                window=self.window_title.get().strip() or None, ignore_focus=False,
+                post=self.post.get(), no_scancode=False, countdown=self.countdown.get(),
+                speed=self.speed.get(), humanize=self.humanize.get())
+            hold = self.hold.get()
+            if (not math.isfinite(args.speed) or args.speed <= 0 or args.countdown < 0
+                    or not math.isfinite(hold) or hold <= 0):
+                raise ValueError
+        except (tk.TclError, ValueError):
+            messagebox.showerror("参数无效", "速度和按键时长必须大于 0，倒计时应为非负整数。")
+            return
+        actions = pa.build_actions(timeline, base, hold, self.sustain.get())
+        self._remember(p)
+        self._set_progress(0.0, actions[-1][0] / args.speed)
+        folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
+        self.log(f"—— 开始：{os.path.basename(p)}，{len(timeline)} 个音符"
+                 + (f"（{folded} 个折叠）" if folded else "") + " ——")
+
+        self.stop_evt = threading.Event()
+        self.playing = True
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        t = threading.Thread(target=self._run, args=(actions, args), daemon=True)
+        t.start()
+
+    def _run(self, actions, args):
+        sender = None
+        result = "已停止。"
+        try:
+            pa.start_panic(self.stop_evt)
+            for i in range(args.countdown, 0, -1):
+                if self.stop_evt.is_set():
+                    return
+                self.set_status(f"{i} 秒后开始，请切到游戏窗口…")
+                self.log(f"{i} …")
+                if self.stop_evt.wait(1):
+                    return
+            if self.stop_evt.is_set():
+                return
+
+            def guard():
+                ui.check_playback_window(args.window)
+
+            guard()
+            sender = pa._make_sender(args)
+            self.set_status("弹奏中… F12 可停止")
+            pa.play(actions, args.speed, args.humanize, self.stop_evt, sender,
+                    guard=guard, loop=False, on_progress=self._on_progress)
+            if not self.stop_evt.is_set():
+                result = None
+        except RuntimeError as exc:
+            self.log(str(exc))
+            result = str(exc)
+        except Exception:
+            self.log("弹奏失败：\n" + traceback.format_exc())
+            result = "弹奏失败，请检查日志。"
+        finally:
+            self.stop_evt.set()  # 结束本轮的 F12 监听
+            if sender:
+                sender.release_all()
+            self.root.after(0, self._done, result)
+
+    def _done(self, result=None):
+        self.playing = False
+        self.status.set(result or "弹奏结束。")
+        if result is not None:
+            self._set_progress(0.0, 0.0)
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        if self.closing:
+            self.root.destroy()
+
+    def stop(self):
+        self.stop_evt.set()
+        self.set_status("正在停止…")
+        self.log("[停止] 已请求停止")
+
+    def on_close(self):
+        self.closing = True
+        self.stop_evt.set()
+        if not self.playing:
+            self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    app = App(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

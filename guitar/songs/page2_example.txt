@@ -1,0 +1,13 @@
+# 和弦模式第 2 页示范：Cmaj7 → C7 → Cm7 → G7
+tempo 88
+pattern D-DU-UDU
+page 2
+
+Cmaj7:4
+C7:4
+Cm7:4
+G7:4
+Cmaj7:4
+Cm9:4
+C9:4
+G7:4

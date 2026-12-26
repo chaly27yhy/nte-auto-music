@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.log
+.recent_*.json
+.nte_*.tmp
+*_recent.json
+build/
+dist/
+.DS_Store
+Thumbs.db
+
+# 实机检查可能包含桌面截图和本地报告。
+/guitar/_check/

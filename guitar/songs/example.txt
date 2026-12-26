@@ -1,0 +1,24 @@
+# 示范和弦谱：G Em C D 流行进行
+# D = 下扫（鼠标右键），U = 上扫（鼠标左键），- = 空拍
+# 先用 --dry-run 预览时间轴，实际演奏前使用 --calibrate 校准。
+
+tempo 90
+pattern D-DU-UDU
+page 1
+
+# 前奏 / A 段
+G:4
+Em:4
+C:4
+D:4
+
+# B 段
+G:4
+D:4
+Em:4
+C:4
+
+# 收尾
+G:2 D:2
+Em:2 C:2
+G:4

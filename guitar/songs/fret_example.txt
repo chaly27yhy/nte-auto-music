@@ -1,0 +1,14 @@
+# 品格模式示范：I → III → V → III（相当于横按 1/3/5 品的和弦）
+mode fret
+tempo 90
+pattern D-DU-UDU
+page 1
+
+I:4
+III:4
+V:4
+III:4
+VI:4
+V:4
+III:4
+I:4
