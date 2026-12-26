@@ -1,0 +1,100 @@
+name: Windows portable release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Piano
+        run: python piano/tests/run_all.py
+      - name: Guitar
+        run: python guitar/tests/run_all.py
+      - name: Launcher
+        run: python tests/test_launcher.py
+      - name: Offline self-check
+        run: python launcher.py --self-check
+      - name: Install build dependency
+        run: python -m pip install "pyinstaller==6.22.3"
+      - name: Build portable ZIP
+        shell: pwsh
+        run: ./tools/build_portable.ps1
+      - name: Verify SHA256 and test the extracted EXE
+        shell: python
+        run: |
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          import zipfile
+
+          archive = Path("dist/NTE-Auto-Music-win64.zip")
+          with archive.open("rb") as src:
+              digest = hashlib.file_digest(src, "sha256").hexdigest()
+          sums = Path("dist/SHA256SUMS.txt").read_text(encoding="ascii")
+          if sums.strip() != f"{digest}  {archive.name}":
+              raise SystemExit("SHA256 mismatch")
+
+          with tempfile.TemporaryDirectory(prefix="portable smoke ") as dest:
+              with zipfile.ZipFile(archive) as bundle:
+                  if any(not name.startswith("NTE-Auto-Music/") for name in bundle.namelist()):
+                      raise SystemExit("Unexpected ZIP root")
+                  bundle.extractall(dest)
+              app = Path(dest, "NTE-Auto-Music")
+              for name in ("NTE-Auto-Music.exe", "_internal", "启动钢琴界面.bat", "启动吉他界面.bat",
+                           "README.md", "LICENSE", "docs/quickstart.md", "docs/guide.md", "docs/troubleshooting.md",
+                           "piano/scores/twinkle.txt", "guitar/songs/example.txt", "guitar/chords.json"):
+                  if not (app / name).exists():
+                      raise SystemExit(f"Missing {name}")
+              if json.loads((app / "guitar/chords.json").read_text(encoding="utf-8")) != {"pages": {}}:
+                  raise SystemExit("Do not publish machine-specific calibration")
+              subprocess.run([app / "NTE-Auto-Music.exe", "--self-check"], cwd=dest, check=True, timeout=60)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NTE-Auto-Music-win64
+          path: |
+            dist/NTE-Auto-Music-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: NTE-Auto-Music-win64
+      - name: Verify downloaded artifact
+        run: sha256sum --check --strict SHA256SUMS.txt
+      - name: Publish the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" NTE-Auto-Music-win64.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes 'Windows x64 免安装版。请下载 NTE-Auto-Music-win64.zip，全部解压后双击 NTE-Auto-Music.exe。上手教程见 docs/quickstart.md。先试听再实弹，F12 停止。自动键鼠操作存在 ACE 反作弊风险，仅在规则明确允许时使用。' \
+            --title "NTE Auto Music $GITHUB_REF_NAME"

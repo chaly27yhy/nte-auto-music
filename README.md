@@ -1,68 +1,93 @@
 # 《异环》钢琴与吉他自动弹奏工具箱
 
-在 Windows 上把 MIDI 或文本曲谱转换为《异环》的键盘、鼠标演奏动作。项目使用 **Python 3.8+ 标准库**，提供 **tkinter 图形界面**和命令行（CLI），无需安装第三方包。
+在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.0 便携版**把钢琴和吉他放在同一个入口，适用于 Windows x64，解压即用，无需安装 Python。
 
-**[钢琴使用指南](piano/README.md) · [吉他使用指南](guitar/README.md) · [B 站实录一](https://www.bilibili.com/video/BV1fqJi6HE98/) · [B 站实录二](https://www.bilibili.com/video/BV1tKsQ64Eoh/)**
+**[下载 Windows 便携版 ZIP](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/NTE-Auto-Music-win64.zip)** · [下载 SHA256SUMS.txt](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/SHA256SUMS.txt) · [所有版本](https://github.com/chaly27yhy/nte-auto-music/releases)
 
-| 乐器与玩法 | 输入文件 | 演奏方式 |
+> **ACE 反作弊风险**　自动按键、移动鼠标和点击可能违反游戏规则，导致账号受限或封禁。仅在明确允许自动化的场景使用。不确定时，停在「试听」或「导出和弦谱」即可。**试听是静音预览**，不会发送演奏输入。实际演奏中按 **F12** 可停止。
+
+## 从这里开始
+
+| 我想做什么 | 去哪里看 |
+| --- | --- |
+| 第一次解压，确认示例能读，学会停下来 | [零基础上手](docs/quickstart.md) |
+| 查 36 键、选吉他玩法、写简谱、把 MIDI 导出为和弦谱 | [完整使用指南](docs/guide.md) |
+| 双击打不开、扫描不到窗口、圆盘点偏、清理记录 | [常见问题与排障](docs/troubleshooting.md) |
+
+## 便携版快速开始
+
+1. 下载 **`NTE-Auto-Music-win64.zip`**，右键选择「全部解压」。保留整个 `NTE-Auto-Music` 文件夹，尤其是 EXE 旁的 `_internal`。发布页的 `Source code` 是给开发者的源码。
+2. 双击 **`NTE-Auto-Music.exe`**，选择「钢琴」。在「曲谱文件」里选 [twinkle.txt](piano/scores/twinkle.txt)，点 **试听（不按键）**。日志出现 **42 个音符**就说明读谱成功，全程不需要打开游戏。
+3. 想试吉他时，打开 `启动吉他界面.bat`，选「和弦圆盘」和 [example.txt](guitar/songs/example.txt)，点 **试听（不弹）**。第一次实弹圆盘前先[校准六个扇区](docs/quickstart.md#首次校准吉他圆盘)。
+4. 确认规则允许后，进入游戏对应乐器界面，点「扫描窗口」并选中游戏标题。点「开始弹奏」或「开始演奏」，在倒计时结束前切回游戏。想中止时按 **F12** 或点「停止」。
+
+已选好乐器时，也可直接双击 `启动钢琴界面.bat` 或 `启动吉他界面.bat`。两个快捷入口都只打开界面。下载链接指向最新正式版，若尚无附件，请查看[发布页与校验说明](docs/troubleshooting.md#下载与校验)。
+
+## 一份谱子能怎么玩
+
+| 乐器与玩法 | 可以打开 | 主要功能与示例 |
 | --- | --- | --- |
-| 钢琴 · 36 键 | MIDI、简谱 `.txt` | 三排字母键配合 `Shift` 和 `Ctrl` 覆盖 36 个半音，支持自动选择音域 |
-| 吉他 · 钢琴键 | MIDI、简谱 `.txt` | E3 至 D#6 共 36 个独立键，适合单音旋律 |
-| 吉他 · 和弦圆盘 | MIDI、和弦谱 `.txt` | 4 页共 24 个和弦，支持自动配和弦、翻页、扫弦和导出文本谱 |
-| 吉他 · 品格圆盘 | 品格谱 `.txt` | 在 5 页中选择 I 至 XXIV 或 Zero，再按节奏扫弦 |
+| 钢琴 · 36 键 | MIDI、简谱 `.txt` | 三排字母键配合 `Shift` / `Ctrl`。MIDI 可自动选音域、只保留旋律。[钢琴示例](piano/scores/ode_to_joy.txt) |
+| 吉他 · 钢琴键模式 | MIDI、简谱 `.txt` | 36 个独立键，适合旋律。可移调、调节长音，无需鼠标校准。[共用简谱](piano/scores/twinkle.txt) |
+| 吉他 · 和弦圆盘 | MIDI、和弦谱 `.txt` | 4 页共 24 个和弦。能估算和弦、导出文本、自动翻页和扫弦。[跨页示例](guitar/songs/crosspage.txt) |
+| 吉他 · 品格圆盘 | 品格谱 `.txt` | 5 页覆盖 I 至 XXIV 和 Zero。按指定节奏扫弦。[品格示例](guitar/songs/fret_example.txt) |
 
-> **ACE 反作弊风险**　自动按键和鼠标操作可能被游戏或 ACE 等反作弊系统判定为违规，导致账号受限或封禁。请遵守游戏规则，仅在明确允许自动化的场景使用。只需查看曲谱时，可使用界面的「试听」或命令行 `--dry-run`，两者都不会发送演奏输入。
+两套界面都有前台窗口检查、进度条和最近曲谱列表。历史与校准的存放位置见[数据与隐私](docs/guide.md#最近曲谱与隐私)。
 
-## 快速开始
+## 界面与实录
 
-1. 在 Windows 上安装带 Tcl/Tk 的 [Python](https://www.python.org/downloads/windows/)。执行 `python -m tkinter` 应能打开测试窗口，确认后关闭即可。
-2. 保留 `piano/` 与 `guitar/` 的相邻目录结构。吉他会复用钢琴的读谱、计时和界面组件。
-3. 双击 `piano/启动界面.bat` 或 `guitar/启动吉他界面.bat`。也可以在仓库根目录执行下面任意一条命令。
+| 钢琴界面 | 吉他界面 |
+| --- | --- |
+| ![钢琴自动弹奏图形界面，显示生日歌试听时间轴与键位映射](docs/screenshots/piano-gui.png) | ![吉他自动弹奏图形界面，显示和弦圆盘模式试听时间轴](docs/screenshots/guitar-gui.png) |
+
+[B 站实录一](https://www.bilibili.com/video/BV1fqJi6HE98/) · [B 站实录二](https://www.bilibili.com/video/BV1tKsQ64Eoh/)
+
+## 从源码运行
+
+使用带 Tcl/Tk 的 Windows [Python](https://www.python.org/downloads/windows/)，推荐 3.12 x64。应用运行时只用标准库。保留相邻的 `piano/` 与 `guitar/` 目录，以下命令均在仓库根目录的 PowerShell 中执行，按需选择一条。
 
 ```powershell
-python piano/gui.py
-python guitar/gui.py
+python launcher.py                # 选择乐器
+python launcher.py --piano        # 直接打开钢琴
+python launcher.py --guitar       # 直接打开吉他
+python launcher.py --self-check   # 无界面离线自检，成功返回 0
 ```
 
-第一次使用可选钢琴的 [小星星](piano/scores/twinkle.txt) 或吉他的 [示范和弦谱](guitar/songs/example.txt)，点击**试听**查看时间轴和预计时长。试听只显示解析结果，不播放音频。
-
-实际演奏前先在游戏内打开对应乐器。点击**扫描窗口**，从下拉列表选择游戏标题，也可手动输入稳定的标题片段。圆盘模式还需校准扇区并核对起始页。点击开始后，在倒计时内切到游戏。**F12** 或界面上的**停止**可中止演奏。
-
-进度条按当前速度显示本轮的已用时间和总时长。曲谱下拉框将最近打开且仍存在的文件放在前面。吉他会按玩法筛选，和弦圆盘选中 MIDI 后可点击**导出和弦谱**另存为 UTF-8 文本。
-
-## 在命令行预览
-
-以下命令均从仓库根目录运行，无需打开游戏。示例中的 MIDI 由测试脚本生成。
+原有的 `python piano/gui.py`、`python guitar/gui.py` 和各乐器 CLI 仍可单独使用。便携版 EXE 也识别上面三个启动参数。要在终端查看时间轴，可用源码版的 `--dry-run`。
 
 ```powershell
 python piano/piano_auto.py piano/scores/twinkle.txt --dry-run
 python guitar/guitar_keys.py piano/scores/twinkle.txt --dry-run
-python guitar/guitar_auto.py guitar/tests/chord_prog.mid --dry-run
+python guitar/guitar_auto.py guitar/songs/crosspage.txt --dry-run
 python guitar/guitar_auto.py guitar/songs/fret_example.txt --mode fret --dry-run
 ```
 
-## 数据与隐私
+更多参数见[钢琴命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/piano/README.md)和[吉他命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/guitar/README.md)。
 
-- 每个界面最多保留 10 条最近曲谱路径，分别存放在 `%LOCALAPPDATA%\nte-auto-music` 下的 `piano_recent.json` 和 `guitar_recent.json`。未设置该环境变量时回退到 `~/.nte-auto-music`。关闭界面后删除相应文件即可清空记录。
-- 窗口扫描只更新本次会话的候选标题。吉他圆盘校准会更新 [guitar/chords.json](guitar/chords.json)。实机检查脚本会截取桌面，输出目录 `guitar/_check/` 已被 Git 忽略。
-- 仓库只附文本示例和程序生成的测试 MIDI，不附第三方 MIDI 曲库。请使用有权使用的曲谱，并在分享前检查路径、截图及曲谱授权。
+## 本地验证与构建
 
-## 本地自测
-
-从仓库根目录在 PowerShell 中依次运行。
+从源码根目录执行。`CI=true` 会跳过需要真实键鼠输入的测试，解析、映射、导出和 GUI 检查仍会运行。
 
 ```powershell
-cd piano
-python tests\run_all.py
-cd ..\guitar
-python tests\run_all.py
-cd ..
+$env:CI = "true"
+python piano/tests/run_all.py
+python guitar/tests/run_all.py
+python tests/test_launcher.py
+python launcher.py --self-check
 ```
 
-自测覆盖读谱、映射、计时、最近曲谱、GUI、MIDI 导出和错误处理，不需要启动游戏。真实键鼠测试会尝试在专用窗口内验证输入。设置 `$env:CI = "true"` 后，或没有可用交互桌面、无法确认窗口焦点时，这些测试会输出 `SKIP`。其他断言继续执行，失败时返回非零退出码。
+只有制作便携包才需要 PyInstaller。以下示例在独立虚拟环境中安装构建依赖，已有环境可直接传给 `-Python`。
 
-[Windows CI](.github/workflows/tests.yml) 在推送、拉取请求和手动触发时，使用 Python 3.12 分别运行两套自测。
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "pyinstaller==6.22.3"
+.\tools\build_portable.ps1 -Python .\.venv\Scripts\python.exe
+```
+
+产物是 `dist/NTE-Auto-Music-win64.zip` 和 `dist/SHA256SUMS.txt`。[Release 工作流](https://github.com/chaly27yhy/nte-auto-music/actions/workflows/release.yml)会在 Windows 上测试、打包、核验哈希，再从 ZIP 解压运行 EXE 自检。手动运行只生成可下载的 Artifact。推送 `v*` 标签且全部检查通过时，独立的发布任务才会创建 Release 并附上这两个文件。
+
+如果 PowerShell 提示脚本未签名，请保留系统的执行策略。可在信任的本地工作目录检出源码后构建，也可在 GitHub Actions 中手动运行 **Windows portable release**。便携版用户无需运行构建脚本。
 
 ## 许可
 
-项目代码采用 [MIT License](LICENSE)。游戏名称及相关标识归各自权利人所有。
+代码采用 [MIT License](LICENSE)。游戏名称及相关标识归各自权利人所有。请只导入、演奏和分享有权使用的曲谱。

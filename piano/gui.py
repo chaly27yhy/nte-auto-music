@@ -13,18 +13,20 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from typing import Optional
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import piano_auto as pa  # noqa: E402
 import gui_common as ui  # noqa: E402
 
+SCORES = pa.resource_dir("piano", "scores")
+HERE = os.path.dirname(SCORES)
+
 
 def score_files():
-    d = os.path.join(HERE, "scores")
-    if not os.path.isdir(d):
+    if not os.path.isdir(SCORES):
         return []
-    names = sorted(n for n in os.listdir(d) if n.lower().endswith((".txt", ".mid", ".midi")))
+    names = sorted(n for n in os.listdir(SCORES) if n.lower().endswith((".txt", ".mid", ".midi")))
     return [os.path.join("scores", n) for n in names]
 
 
@@ -214,7 +216,7 @@ class App:
     def browse(self):
         p = filedialog.askopenfilename(
             title="选择 MIDI 或简谱",
-            initialdir=os.path.join(HERE, "scores"),
+            initialdir=SCORES,
             filetypes=[("曲谱", "*.mid *.midi *.txt"), ("所有文件", "*.*")],
         )
         if p:

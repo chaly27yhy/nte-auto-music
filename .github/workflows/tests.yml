@@ -24,8 +24,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Piano
-        working-directory: piano
-        run: python tests/run_all.py
+        run: python piano/tests/run_all.py
       - name: Guitar
-        working-directory: guitar
-        run: python tests/run_all.py
+        run: python guitar/tests/run_all.py
+      - name: Launcher
+        run: python tests/test_launcher.py
+      - name: Offline self-check
+        run: python launcher.py --self-check

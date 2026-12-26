@@ -45,12 +45,14 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 from ctypes import wintypes as wt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "piano"))
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "piano"))
 import piano_auto as pa  # noqa: E402  复用 F12 急停、精确定时、前台窗口检测
 
 
@@ -69,7 +71,31 @@ def _enable_dpi_awareness():
 
 _enable_dpi_awareness()
 
-CHORDS_FILE = os.path.join(HERE, "chords.json")
+
+def resolve_chords_file():
+    """校准只写 EXE 旁或用户目录，不写 PyInstaller 的 _internal。"""
+    folder = os.path.join(pa.app_root(), "guitar")
+    portable = os.path.join(folder, "chords.json")
+    fallback = os.path.join(pa.default_state_dir(), "chords.json")
+    if not os.access(folder, os.W_OK):
+        return fallback
+    if os.path.exists(portable) and not os.access(portable, os.W_OK):
+        return fallback
+    # Windows 的 os.access 不一定反映 ACL。已有回退数据时，确认能写
+    # 同目录临时文件和目标文件，避免重启后又读到只读的初始配置。
+    if os.path.isfile(fallback):
+        try:
+            with tempfile.NamedTemporaryFile(dir=folder, prefix=".nte_", suffix=".tmp"):
+                pass
+            if os.path.isfile(portable):
+                with open(portable, "r+b"):
+                    pass
+        except OSError:
+            return fallback
+    return portable
+
+
+CHORDS_FILE = resolve_chords_file()
 
 # 圆盘 6 个扇区，从正上方开始顺时针
 WHEEL_ORDER = ("上方", "右上", "右下", "下方", "左下", "左上")
@@ -443,13 +469,17 @@ def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None):
 def load_chords():
     if not os.path.isfile(CHORDS_FILE):
         return {"pages": {}}
-    with open(CHORDS_FILE, encoding="utf-8") as f:
+    with open(CHORDS_FILE, encoding="utf-8-sig") as f:
         data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("pages", {}), dict):
+        raise ValueError(f"校准文件格式错误：{CHORDS_FILE}")
     data.setdefault("pages", {})
 
     # 旧格式 {页码: {名字: [x,y]}} -> 新格式 {页码: {"names": [...], "pos": [[x,y] x6]}}
     for key, val in list(data["pages"].items()):
-        if isinstance(val, dict) and "pos" in val:
+        if not isinstance(val, dict):
+            raise ValueError(f"校准文件第 {key} 页格式错误：{CHORDS_FILE}")
+        if "pos" in val:
             val.setdefault("names", [])
             continue
         names = list(val.keys())
@@ -468,8 +498,19 @@ def load_chords():
 
 
 def save_chords(data):
-    with open(CHORDS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    global CHORDS_FILE
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fallback = os.path.join(pa.default_state_dir(), "chords.json")
+    if CHORDS_FILE != fallback:
+        try:
+            pa.write_text_atomic(CHORDS_FILE, text)
+            return
+        except OSError:
+            # 探测后权限也可能变化，只有成功写入后才切换读取路径。
+            pass
+    os.makedirs(os.path.dirname(fallback), exist_ok=True)
+    pa.write_text_atomic(fallback, text)
+    CHORDS_FILE = fallback
 
 
 def page_slots(data, page):
@@ -578,7 +619,10 @@ def print_mapping(page=None, mode="chord"):
     if not data["pages"]:
         print("还没有校准坐标。下面是游戏里的圆盘布局，校准前先对照一下：")
         _print_table(mode, page)
-        print("\n校准命令：python guitar_auto.py --calibrate 1")
+        if getattr(sys, "frozen", False):
+            print("\n请将游戏和工具的页码对齐，再点击「校准本页」。")
+        else:
+            print("\n校准命令：python guitar_auto.py --calibrate 1")
         print("（两种模式共用坐标，校准一次即可。）")
         return
     if data.get("screen"):

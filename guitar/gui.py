@@ -21,14 +21,18 @@ import tkinter as tk
 import traceback
 from tkinter import ttk, filedialog, messagebox
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "piano"))
+if not getattr(sys, "frozen", False):
+    module_dir = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, module_dir)
+    sys.path.insert(0, os.path.join(os.path.dirname(module_dir), "piano"))
 
 import guitar_auto as ga  # noqa: E402
 import guitar_keys as gk  # noqa: E402
 import piano_auto as pa  # noqa: E402
 import gui_common as ui  # noqa: E402
+
+SONGS = pa.resource_dir("guitar", "songs")
+HERE = os.path.dirname(SONGS)
 
 MODES = (
     ("keys", "钢琴键模式"),
@@ -92,9 +96,9 @@ def matches_mode(path, mode):
 def songs_for(mode):
     """按玩法列出可选曲谱。"""
     out = []
-    dirs = [os.path.join(HERE, "songs")]
+    dirs = [SONGS]
     if mode == "keys":
-        dirs.insert(0, os.path.join(os.path.dirname(HERE), "piano", "scores"))
+        dirs.insert(0, pa.resource_dir("piano", "scores"))
     extensions = (".txt",) if mode == "fret" else (".txt", ".mid", ".midi")
     for directory in dirs:
         if os.path.isdir(directory):
@@ -339,7 +343,7 @@ class App:
     def browse(self):
         fret = self.mode.get() == "fret"
         types = [("品格谱", "*.txt")] if fret else [("曲谱", "*.txt *.mid *.midi")]
-        path = filedialog.askopenfilename(initialdir=os.path.join(HERE, "songs"),
+        path = filedialog.askopenfilename(initialdir=SONGS,
                                           filetypes=types)
         if path:
             if not matches_mode(path, self.mode.get()):
@@ -376,7 +380,7 @@ class App:
 
     def open_folder(self):
         try:
-            os.startfile(os.path.join(HERE, "songs"))
+            os.startfile(SONGS)
         except Exception as e:
             self.log(f"打不开文件夹：{e}")
 
@@ -662,11 +666,15 @@ class App:
 
     def show_mapping(self):
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            if self.mode.get() == "keys":
-                gk.print_mapping()
-            else:
-                ga.print_mapping(str(self.page.get()), self.mode.get())
+        try:
+            with contextlib.redirect_stdout(buf):
+                if self.mode.get() == "keys":
+                    gk.print_mapping()
+                else:
+                    ga.print_mapping(str(self.page.get()), self.mode.get())
+        except (OSError, ValueError) as exc:
+            self.log(f"无法读取校准文件 {ga.CHORDS_FILE}：{exc}")
+            return
         self.log(buf.getvalue().rstrip())
 
     def diagnose(self):
@@ -679,7 +687,13 @@ class App:
                          f"管理员={pa.is_elevated(pa.window_pid(hwnd))}")
         else:
             lines.append("没找到标题包含「%s」的窗口" % self.window_title.get())
-        data = ga.load_chords()
+        lines.append(f"校准文件：{ga.CHORDS_FILE}")
+        try:
+            data = ga.load_chords()
+        except (OSError, ValueError) as exc:
+            lines.append(f"读取失败：{exc}。请把校准文件改名备份后重新校准。")
+            self.log("\n".join(lines))
+            return
         pages = data.get("pages", {})
         lines.append(f"已校准页：{', '.join(sorted(pages)) if pages else '（无）'}")
         if self.mode.get() != "keys":

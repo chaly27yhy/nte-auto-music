@@ -51,6 +51,24 @@ def format_duration(seconds: float) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
+def app_root() -> str:
+    """源码根目录或便携版 EXE 所在目录，不依赖启动时的工作目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resource_dir(*parts: str) -> str:
+    """优先使用用户可见的曲谱目录，只有整目录缺失时才查找包内副本。"""
+    external = os.path.join(app_root(), *parts)
+    bundle = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and bundle and not os.path.isdir(external):
+        internal = os.path.join(bundle, *parts)
+        if os.path.isdir(internal):
+            return internal
+    return external
+
+
 def default_state_dir() -> str:
     """仅返回用户状态目录，首次写入时再创建。"""
     local = os.environ.get("LOCALAPPDATA")
