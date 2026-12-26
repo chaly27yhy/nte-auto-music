@@ -1,6 +1,6 @@
 # 《异环》钢琴与吉他自动弹奏工具箱
 
-在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.1 便携版**把钢琴和吉他放在同一个入口，适用于 Windows x64，解压即用，无需安装 Python。
+在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.2** 支持 Windows x64，便携版解压即用，无需安装 Python。
 
 **[下载 Windows 便携版 ZIP](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/NTE-Auto-Music-win64.zip)** · [下载 SHA256SUMS.txt](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/SHA256SUMS.txt) · [所有版本](https://github.com/chaly27yhy/nte-auto-music/releases)
 
@@ -18,8 +18,12 @@
 
 1. 下载 **`NTE-Auto-Music-win64.zip`**，右键选择「全部解压」。保留整个 `NTE-Auto-Music` 文件夹，尤其是 EXE 旁的 `_internal`。发布页的 `Source code` 是给开发者的源码。
 2. 双击 **`NTE-Auto-Music.exe`**，点 **新手一键试听**，立即查看钢琴示例 [twinkle.txt](piano/scores/twinkle.txt) 前 10 秒的时间轴。全曲共 **42 个音符**，无需打开游戏。
-3. 直接打开钢琴或吉他界面时，示例已选好，点 **试听（不按键）** 即可。想看吉他扫弦，切到「和弦圆盘」试听 [example.txt](guitar/songs/example.txt)。源码和便携版的圆盘校准均从空页开始，第一次实弹前先[校准六个扇区](docs/quickstart.md#首次校准吉他圆盘)。
-4. 确认规则允许后，进入游戏对应乐器界面，点「扫描窗口」并选中游戏标题。**钢琴界面实弹必须指定目标窗口。** 点「开始弹奏」或「开始演奏」，在倒计时结束前切回游戏。按 **F12** 或点「停止」可中止。
+3. 钢琴和吉他界面都已选好示例，点 **试听（不按键）** 即可。想看吉他扫弦，切到「和弦圆盘」试听 [example.txt](guitar/songs/example.txt)。
+4. 确认规则允许后，进入游戏对应乐器界面，点「扫描窗口」并选中游戏标题。吉他圆盘首次实弹前请先[校准并验证六个扇区](docs/quickstart.md#首次校准吉他圆盘)。点「开始弹奏」或「开始演奏」，在倒计时结束前切回游戏。前台检查会锁定这个窗口，切到同名窗口也会停止。
+
+**吉他圆盘只需校准一页。** 先试「按窗口自动估算」。若位置不准，点「2 点快速校准（上 + 下）」，依次指向上方和下方，各按一次 F8。也可逐点记录或只修正一个扇区。点「验证圆盘（仅悬停）」确认六格依次高亮，再点「保存校准」。和弦、品格的所有页共用这六点。能读取游戏客户区时，坐标会随窗口移动。校准不截屏，也不读取游戏内存。
+
+**默认用普通用户权限启动。** 两个界面均显示当前权限。若游戏权限更高，Windows 的用户界面权限隔离（UIPI）可能阻止输入。工具会在实弹前暂停，确认需要时才选择「以管理员身份重启（UAC）」。取消会保留原窗口，重启后需手动开始。「无法确认」表示权限未知，工具不会自动提权。[权限排障](docs/troubleshooting.md#管理员权限与-uac)
 
 已选好乐器时，也可直接双击 `启动钢琴界面.bat` 或 `启动吉他界面.bat`。两个快捷入口都只打开界面。下载链接指向最新正式版，若尚无附件，请查看[发布页与校验说明](docs/troubleshooting.md#下载与校验)。
 
@@ -38,7 +42,7 @@
 
 | 钢琴界面 | 吉他界面 |
 | --- | --- |
-| ![钢琴界面，显示小星星前 10 秒的时间轴和实弹窗口要求](docs/screenshots/piano-gui.png) | ![吉他界面，显示和弦圆盘试听时间轴和当前页校准数量](docs/screenshots/guitar-gui.png) |
+| ![钢琴界面，显示小星星前 10 秒的时间轴、前台窗口和权限](docs/screenshots/piano-gui.png) | ![吉他界面，显示圆盘自动估算、两点校准、悬停验证与试听时间轴](docs/screenshots/guitar-gui.png) |
 
 [B 站实录一](https://www.bilibili.com/video/BV1fqJi6HE98/) · [B 站实录二](https://www.bilibili.com/video/BV1tKsQ64Eoh/)
 

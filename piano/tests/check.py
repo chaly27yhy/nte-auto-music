@@ -228,7 +228,7 @@ def t_best_base():
 
 
 def t_duration():
-    for seconds, expected in ((-1, "00:00"), (0, "00:00"), (9.9, "00:09"),
+    for seconds, expected in ((-1, "00:00"), (0, "00:00"), (9.9, "00:09"), (29 - 1e-12, "00:29"),
                               (60, "01:00"), (125.75, "02:05"), (6001, "100:01")):
         check(f"时长 {seconds} → {expected}", pa.format_duration(seconds) == expected)
 
@@ -350,7 +350,8 @@ def t_progress():
     frames = []
     now = [0.0]
 
-    def advance(target):
+    def advance(target, stop_evt):
+        assert not stop_evt.is_set()
         now[0] = max(now[0], target)
 
     with mock.patch.object(pa.time, "perf_counter", side_effect=lambda: now[0]), \

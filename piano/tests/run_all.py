@@ -19,6 +19,7 @@ env["PYTHONDONTWRITEBYTECODE"] = "1"
 STEPS = [
     ("生成测试 MIDI", os.path.join(HERE, "gen_midis.py")),
     ("解析器 / 键位 / 简谱断言", os.path.join(HERE, "check.py")),
+    ("升降号、同键冲突、调度及前台保护", os.path.join(HERE, "test_playback.py")),
     ("GUI 冒烟", os.path.join(HERE, "gui_smoke.py")),
     ("SendInput 按键状态", os.path.join(HERE, "sendinput_state.py")),
     ("SendInput 窗口事件", os.path.join(HERE, "sendinput_smoke.py")),

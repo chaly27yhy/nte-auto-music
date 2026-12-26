@@ -43,6 +43,8 @@ def main():
 
     # 和弦/品格页面
     run("页面模式测试", [os.path.join(HERE, "test_pages.py")])
+    run("跨页调度、按键冲突和 MIDI 边界", [os.path.join(HERE, "test_wheel.py")])
+    run("圆盘校准、相对坐标和仅悬停验证", [os.path.join(HERE, "test_calibration.py")])
     run("品格谱 dry-run", [os.path.join(ROOT, "guitar_auto.py"),
                          os.path.join("songs", "fret_example.txt"), "--dry-run"])
     run("第2页和弦谱 dry-run", [os.path.join(ROOT, "guitar_auto.py"),

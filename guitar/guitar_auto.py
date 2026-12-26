@@ -43,7 +43,6 @@ import json
 import math
 import os
 import re
-import struct
 import sys
 import tempfile
 import threading
@@ -58,44 +57,64 @@ import cli_common  # noqa: E402
 
 
 def _enable_dpi_awareness():
-    """按真实像素工作：高分屏上不声明 DPI 感知的话，坐标/截图会被虚拟化成一半。"""
+    """在创建窗口之前启用真实像素坐标。Win32 BOOL 与 HRESULT 成功值不同。"""
     try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
-        return
-    except Exception:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return True
+    except (AttributeError, OSError):
         pass
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_DPI_AWARE
-    except Exception:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return True
+    except (AttributeError, OSError):
         pass
+    try:
+        return bool(ctypes.windll.user32.SetProcessDPIAware())
+    except (AttributeError, OSError):
+        return False
 
 
 _enable_dpi_awareness()
 
 
-def resolve_chords_file():
-    """源码优先读取本机副本，便携版只使用 EXE 旁的配置或用户目录。"""
+def _preferred_file():
     folder = os.path.join(pa.app_root(), "guitar")
-    portable = os.path.join(folder, "chords.json")
     local = os.path.join(folder, "chords.local.json")
     if not getattr(sys, "frozen", False) and os.path.isfile(local):
-        portable = local
+        return local
+    return os.path.join(folder, "chords.json")
+
+
+def _file_version(path):
+    """记录写入被拒时原文件的身份，避免下一次误读别的便携目录的回退配置。"""
+    try:
+        if not os.path.exists(path):
+            # 初次保存就被 ACL 拒绝时只有目录可供识别，仍可在下次启动时找回校准。
+            folder = os.stat(os.path.dirname(path))
+            return [folder.st_dev, folder.st_ino, None]
+        stat = os.stat(path)
+        return [stat.st_dev, stat.st_ino, stat.st_mtime_ns]
+    except OSError:
+        return None
+
+
+def resolve_chords_file():
+    """只读选址。Windows ACL 可能与 os.access 不同，实际保存时再尝试原子写入。"""
+    portable = _preferred_file()
     fallback = os.path.join(pa.default_state_dir(), "chords.json")
-    if not os.access(folder, os.W_OK):
+    if not os.access(os.path.dirname(portable), os.W_OK):
         return fallback
     if os.path.exists(portable) and not os.access(portable, os.W_OK):
         return fallback
-    # Windows 的 os.access 不一定反映 ACL。已有回退数据时，确认能写
-    # 同目录临时文件和目标文件，避免重启后又读到只读的初始配置。
     if os.path.isfile(fallback):
         try:
-            with tempfile.NamedTemporaryFile(dir=folder, prefix=".nte_", suffix=".tmp"):
-                pass
-            if os.path.isfile(portable):
-                with open(portable, "r+b"):
-                    pass
-        except OSError:
-            return fallback
+            with open(fallback, encoding="utf-8-sig") as src:
+                saved = json.load(src)
+            version = _file_version(portable)
+            if version and isinstance(saved, dict) and saved.get("_fallback_for") == version:
+                return fallback
+        except (OSError, ValueError, RecursionError):
+            pass
     return portable
 
 
@@ -125,6 +144,19 @@ MODE_NAMES = {"chord": "和弦", "fret": "品格"}
 
 def page_table(page, mode):
     return (FRET_PAGES if mode == "fret" else CHORD_PAGES).get(str(page))
+
+
+def validate_page(page, mode, name=None, line=""):
+    if mode not in MODES:
+        raise ValueError(f"{line}未知圆盘模式「{mode}」。")
+    names = page_table(page, mode)
+    if not names:
+        maximum = len(FRET_PAGES if mode == "fret" else CHORD_PAGES)
+        raise ValueError(f"{line}{MODE_NAMES[mode]}模式页码必须在 1 到 {maximum} 之间，收到「{page}」。")
+    if name is not None and name not in names:
+        raise ValueError(f"{line}{MODE_NAMES[mode]}「{name}」不属于第 {page} 页。"
+                         f"本页可用：{'、'.join(dict.fromkeys(names))}。")
+    return str(page)
 
 
 def known_slot(name):
@@ -162,6 +194,31 @@ class _POINT(ctypes.Structure):
 
 USER32.GetCursorPos.argtypes = (ctypes.POINTER(_POINT),)
 USER32.GetCursorPos.restype = wt.BOOL
+USER32.GetClientRect.argtypes = (wt.HWND, ctypes.POINTER(wt.RECT))
+USER32.GetClientRect.restype = wt.BOOL
+USER32.ClientToScreen.argtypes = (wt.HWND, ctypes.POINTER(_POINT))
+USER32.ClientToScreen.restype = wt.BOOL
+USER32.IsIconic.argtypes = (wt.HWND,)
+USER32.IsIconic.restype = wt.BOOL
+USER32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+USER32.GetAsyncKeyState.restype = wt.SHORT
+
+
+def client_rect(hwnd):
+    """游戏客户区的 (屏幕左边, 屏幕顶部, 宽, 高)。最小化或不可读时返回 None。"""
+    if not hwnd:
+        return None
+    rect, origin = wt.RECT(), _POINT()
+    try:
+        if USER32.IsIconic(hwnd) or not USER32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return None
+        if not USER32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            return None
+    except (OSError, ctypes.ArgumentError):
+        return None
+    if rect.right <= 0 or rect.bottom <= 0:
+        return None
+    return origin.x, origin.y, rect.right, rect.bottom
 
 
 def cursor_pos():
@@ -171,6 +228,11 @@ def cursor_pos():
     return pt.x, pt.y
 
 
+def virtual_desktop():
+    """虚拟桌面左上角及宽高，副屏可位于主屏左侧或上方。"""
+    return [USER32.GetSystemMetrics(index) for index in (76, 77, 78, 79)]
+
+
 def set_cursor(x, y):
     """把鼠标挪到屏幕坐标 (x, y)。
 
@@ -178,16 +240,17 @@ def set_cursor(x, y):
     悬停高亮才会跟着变；被系统忽略时退回 SetCursorPos。
     """
     x, y = int(x), int(y)
-    vx = USER32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-    vy = USER32.GetSystemMetrics(77)
-    vw = USER32.GetSystemMetrics(78)
-    vh = USER32.GetSystemMetrics(79)
+    vx, vy, vw, vh = virtual_desktop()
+    if not (vx <= x < vx + vw and vy <= y < vy + vh):
+        raise RuntimeError(f"坐标 ({x}, {y}) 超出当前虚拟桌面，请重新验证圆盘。")
     nx = int(round((x - vx) * 65535 / max(1, vw - 1)))
     ny = int(round((y - vy) * 65535 / max(1, vh - 1)))
     inp = pa.INPUT()
     inp.type = 0
     inp.mi = pa._MOUSEINPUT(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, 0)
-    USER32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(pa.INPUT))
+    if USER32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(pa.INPUT)) != 1:
+        raise RuntimeError("SendInput 未能移动鼠标。请检查窗口焦点与权限。若游戏权限更高，"
+                           "Windows UIPI 可能阻止输入，可在界面选择「以管理员身份重启（UAC）」。")
 
     px, py = cursor_pos()
     if abs(px - x) <= 2 and abs(py - y) <= 2:
@@ -195,7 +258,7 @@ def set_cursor(x, y):
     if not USER32.SetCursorPos(x, y):
         raise RuntimeError(
             f"移动鼠标到 ({x}, {y}) 失败：系统拒绝了鼠标输入。"
-            "请用普通权限（不要用管理员/受限沙箱）运行，并确认没有别的程序锁定鼠标。"
+            "请检查鼠标是否被锁定。默认以普通权限运行，游戏权限更高时可按需通过 UAC 重启。"
         )
     px, py = cursor_pos()
     if abs(px - x) > 2 or abs(py - y) > 2:
@@ -224,27 +287,33 @@ class Sheet:
         self.blocks = blocks or []  # [(和弦名/品格名, 拍数, 所在页)]
 
 
-def parse_sheet(text):
+def parse_sheet(text, *, default_mode="chord"):
     """解析和弦谱文本。坏行直接报错，免得弹到一半才发现。"""
-    sheet = Sheet()
+    sheet = Sheet(mode=default_mode)
     cur_page = None
+    page_lines = []
+    block_lines = []
     for lineno, raw in enumerate(text.splitlines(), 1):
         # 注释始于行首或空白后的 #，保留 D/F# 等和弦中的升号。
         line = re.split(r"(?<!\S)#", raw, maxsplit=1)[0].strip()
         if not line:
             continue
-        low = line.lower()
-        if low.startswith(("tempo", "bpm")):
-            sheet.tempo = float(line.replace("=", " ").split()[-1])
-        elif low.startswith("pattern"):
-            sheet.pattern = line.replace("=", " ").split()[-1].strip()
-        elif low.startswith("page"):
-            value = line.replace("=", " ").split()[-1].strip()
+        parts = line.replace("=", " ").split()
+        key = parts[0].lower() if parts else ""
+        if key in ("tempo", "bpm", "pattern", "mode", "page") and len(parts) != 2:
+            raise ValueError(f"第 {lineno} 行 {key} 后应填写一个值。")
+        if key in ("tempo", "bpm"):
+            sheet.tempo = pa.checked_number(float(parts[1]), f"第 {lineno} 行速度 BPM")
+        elif key == "pattern":
+            sheet.pattern = parts[1]
+        elif key == "page":
+            value = parts[1]
+            page_lines.append((lineno, value))
             if sheet.page is None:
                 sheet.page = value   # 第一条 page：开始弹时游戏停在这一页
             cur_page = value
-        elif low.startswith("mode"):
-            value = line.replace("=", " ").split()[-1].strip().lower()
+        elif key == "mode":
+            value = parts[1].lower()
             if value in ("品格", "fret", "scale"):
                 sheet.mode = "fret"
             elif value in ("和弦", "chord"):
@@ -260,20 +329,28 @@ def parse_sheet(text):
                     beats = float(beats)
                 except ValueError:
                     raise ValueError(f"第 {lineno} 行拍数不对：{token!r}")
-                if beats <= 0:
-                    raise ValueError(f"第 {lineno} 行拍数必须大于 0：{token!r}")
+                pa.checked_number(beats, f"第 {lineno} 行拍数", allow_zero=True)
+                block_lines.append(lineno)
                 sheet.blocks.append((name.strip(), beats, cur_page or sheet.page or "1"))
+    for lineno, page in page_lines:
+        validate_page(page, sheet.mode, line=f"第 {lineno} 行：")
+    for lineno, (name, _, page) in zip(block_lines, sheet.blocks):
+        validate_page(page, sheet.mode, name, line=f"第 {lineno} 行：")
     if not sheet.blocks:
-        raise ValueError("谱子里没有和弦")
-    if not sheet.pattern:
-        raise ValueError("pattern 不能为空")
+        raise ValueError("谱子里没有和弦或品格。")
+    validate_pattern(sheet.pattern)
     return sheet
 
 
-def read_sheet(path):
+def validate_pattern(pattern):
+    if not pattern or any(ch not in "DU-" for ch in pattern.upper()):
+        raise ValueError("扫弦节奏 pattern 只能使用 D、U 和 -，且不能为空。")
+
+
+def read_sheet(path, *, default_mode="chord"):
     try:
         with open(path, encoding="utf-8-sig") as f:
-            return parse_sheet(f.read())
+            return parse_sheet(f.read(), default_mode=default_mode)
     except UnicodeDecodeError:
         raise ValueError(
             "这不是文本曲谱（看起来是 MIDI 或别的二进制文件）。"
@@ -307,37 +384,13 @@ CHORD_BASS = {"G/B": 11, "Am7/G": 7, "D/F#": 6, "F/A": 9,
 CHORD_PAGE_OF = {name: page for page, names in CHORD_PAGES.items() for name in names}
 
 
-def _midi_tempo(path):
-    """读 MIDI 的第一个 tempo（BPM）；读不到按 120。"""
-    with open(path, "rb") as src:
-        data = src.read()
-    if len(data) < 14 or data[:4] != b"MThd":
-        raise ValueError("不是有效的 MIDI 文件")
-    _fmt, ntrk, division = struct.unpack(">HHH", data[8:14])
-    if division & 0x8000:
-        raise ValueError("暂不支持 SMPTE 时间格式的 MIDI")
-    pos = 14
-    tracks = []
-    while pos + 8 <= len(data) and len(tracks) < ntrk:
-        chunk = data[pos:pos + 4]
-        ln = struct.unpack(">I", data[pos + 4:pos + 8])[0]
-        pos += 8
-        if chunk == b"MTrk":
-            tracks.append(data[pos:pos + ln])
-        pos += ln
-    tempos = []
-    for buf in tracks:
-        try:
-            events = pa._track_events(buf)
-        except Exception:
-            continue
-        for tick, kind, a, b, _c in events:
-            if kind == "meta" and a == 0x51 and len(b) == 3:
-                tempos.append((tick, (b[0] << 16) | (b[1] << 8) | b[2]))
+def _first_bpm(tempos):
+    # 同 tick 时最后一条速度事件生效。仅在导出文本时格式化 BPM。
     if not tempos:
         return 120.0
-    tempos.sort()
-    return round(60_000_000.0 / tempos[0][1], 3)
+    first = tempos[0][0]
+    us = next(us for tick, us in reversed(tempos) if tick == first)
+    return 60_000_000.0 / pa.checked_number(us, "MIDI 每拍微秒数")
 
 
 def _best_chord(weights, bass_pc=None):
@@ -345,6 +398,7 @@ def _best_chord(weights, bass_pc=None):
     total = sum(weights.values())
     if total <= 0:
         return None
+    present = {pc for pc, weight in weights.items() if weight > 0}
     best_name, best_score = None, -9.0
     for name, tones in CHORD_TONES.items():
         tones = set(tones)
@@ -353,6 +407,10 @@ def _best_chord(weights, bass_pc=None):
             continue
         outside = total - inside
         score = inside / total - 0.55 * outside / total
+        # 覆盖率相同，优先选择实际听到的音集。避免大三和弦吞掉五度和弦，
+        # 或 C9 / Cmaj9 在缺少七音时压过 Cadd9。单音仍优先常用页。
+        if len(present) >= 2:
+            score -= 0.04 * len(tones - present)
         if bass_pc is not None and CHORD_BASS.get(name) == bass_pc:
             score += 0.08
         score -= 0.002 * (int(CHORD_PAGE_OF.get(name, "1")) - 1)
@@ -366,28 +424,33 @@ def midi_to_sheet(path, pattern="D-DU-UDU", beats_per_bar=4):
 
     返回 (sheet, progression, text)。识别不出来的小节沿用上一个和弦。
     """
-    notes = pa.read_midi(path)
+    division, tempos, notes = pa.read_midi_ticks(path)
     if not notes:
         raise ValueError("MIDI 里没有音符")
-    bpm = _midi_tempo(path)
-    bar = beats_per_bar * 60.0 / bpm
-    end_t = max(s + d for s, d, _m in notes)
-    nbars = max(1, int(math.ceil(end_t / bar - 1e-6)))
+    bpm = _first_bpm(tempos)
+    # 按原始 tick 划分小节，避免 BPM 取整、速度变化或键盘最短按键时长多算一小节。
+    bar = pa.checked_number(beats_per_bar, "每小节拍数") * division
+    if bar < 1 or not math.isfinite(bar):
+        raise ValueError("每小节至少需要 1 tick。")
+    end_tick = max(end for _, end, _ in notes)
+    nbars = -(-end_tick // bar) if isinstance(bar, int) else math.ceil(end_tick / bar)
+    if nbars > 1_000_000:
+        raise ValueError("MIDI 小节数异常，请检查文件的时间格式。")
     progression = []
     prev = None
-    # read_midi 按起音时间排序。跨小节的长音保留到结束，新音只入队一次。
+    # read_midi_ticks 按起音时间排序。跨小节的长音保留到结束，新音只入队一次。
     active = []
     index = 0
     for b in range(nbars):
         b0, b1 = b * bar, (b + 1) * bar
-        active = [note for note in active if note[0] + note[1] > b0]
+        active = [note for note in active if note[1] > b0]
         while index < len(notes) and notes[index][0] < b1:
             active.append(notes[index])
             index += 1
         weights = {}
         lowest = None
-        for s, d, m in active:
-            ov = min(s + d, b1) - max(s, b0)
+        for s, end, m in active:
+            ov = min(end, b1) - max(s, b0)
             if ov <= 0:
                 continue
             pc = m % 12
@@ -412,57 +475,70 @@ def midi_to_sheet(path, pattern="D-DU-UDU", beats_per_bar=4):
     return parse_sheet(text), progression, text
 
 
-def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None):
-    """和弦谱 -> [(秒, 类型, 值)]，类型：move / down / up / switch（翻页）。
+FLIP_HOLD = 0.05
+FLIP_GAP = 0.14
+MIN_HOVER = 0.01
 
-    start_page：开始弹时游戏停在哪一页（默认取谱子第一条 page / 第一块所在页）。
-    """
-    beat = 60.0 / sheet.tempo
-    slot = 4.0 * beat / len(sheet.pattern)  # pattern 默认按一小节 4 拍铺
+
+def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None, *,
+                 speed=1.0, click_hold=0.02):
+    """按谱面秒返回动作。翻页、点击和悬停占用真实时间，由 speed 换回谱面时间。"""
+    pa.checked_number(speed, "速度倍率")
+    pa.checked_number(click_hold, "扫弦按住时长")
+    pa.checked_number(hover, "悬停延时", allow_zero=True)
+    pa.checked_number(switch_lead, "翻页提前量", allow_zero=True)
+    validate_pattern(sheet.pattern)
+    beat = pa.checked_number(60.0 / pa.checked_number(sheet.tempo, "速度 BPM"), "每拍时长")
+    slot = pa.checked_number(4.0 * beat / len(sheet.pattern), "扫弦间隔")
+    hover = pa.checked_number(max(hover, MIN_HOVER) * speed, "实际悬停延时")
+    click = pa.checked_number(click_hold * speed, "实际扫弦时长")
+    lead = pa.checked_number(switch_lead * speed, "实际翻页提前量", allow_zero=True)
+    if sheet.page is not None:
+        validate_page(sheet.page, sheet.mode)
+    page = sheet.page if start_page in (None, "") else start_page
+    current = validate_page(page, sheet.mode) if page is not None else None
     events = []
-    t = 0.0
+    t = available = 0.0
     last = None
     last_strum = None
-    cur_page = str(start_page) if start_page not in (None, "") else None
+    slots_left = 1_000_000  # 拒绝损坏谱子中会耗尽内存的槽位数
     for name, beats, page in sheet.blocks:
-        page = str(page)
-        dur = beats * beat
-        switch_t = None
-
-        if cur_page is None:
-            cur_page = page          # 开始弹时游戏就停在第一块所在的页
-        elif page != cur_page:
-            # 翻页要赶在上一小节最后一个音之后、下一小节第一个音之前
-            switch_t = t - switch_lead
+        page = validate_page(page, sheet.mode, name)
+        if not pa.checked_number(beats, "拍数", allow_zero=True):
+            continue
+        dur = pa.checked_number(beats * beat, "段落时长")
+        count = beats * (len(sheet.pattern) / 4)
+        if count > slots_left:
+            raise ValueError("扫弦槽位数过大，请检查拍数和节奏型。")
+        n = round(count)
+        slots_left -= n
+        if current is not None and page != current:
+            flip = abs(int(page) - int(current)) * (FLIP_HOLD + FLIP_GAP) * speed
+            # 能提前时预留完整翻页时间，来不及时顺延后续动作，不挤掉悬停。
+            switch = max(available, t - max(lead, flip))
             if last_strum is not None:
-                switch_t = max(switch_t, last_strum + 0.06)
-            switch_t = max(0.0, min(switch_t, t + 0.2))
-            events.append((switch_t, "switch", page))
-            cur_page = page
-
-        move_t = max(0.0, t - hover * 0.5)
-        if switch_t is not None:
-            move_t = max(move_t, switch_t + 0.12)  # 等翻页动画结束再移过去选和弦
+                switch = max(switch, last_strum + 0.06 * speed)
+            events.append((switch, "switch", page))
+            available = switch + flip
+            last = None
+        current = page
         if name != last:
-            events.append((move_t, "move", name))
+            move = max(available, t - hover * 0.5)
+            events.append((move, "move", name))
+            available = move + hover
             last = name
-
-        n = int(round(dur / slot))
         for j in range(n):
             ch = sheet.pattern[j % len(sheet.pattern)].upper()
-            if ch not in ("D", "U"):
+            if ch == "-":
                 continue
-            ts = t + j * slot
-            if ts > t + dur - 1e-9:
-                break
-            if j == 0:
-                ts += hover  # 换和弦后的第一下稍等，确保悬停生效
-            if switch_t is not None:
-                ts = max(ts, move_t + 0.15)
+            nominal = t + j * slot + (hover if j == 0 else 0.0)
+            if available > nominal:
+                t += available - nominal
+            ts = pa.checked_number(max(available, nominal), "扫弦时间", allow_zero=True)
             events.append((ts, "down" if ch == "D" else "up", name))
-            last_strum = ts if last_strum is None else max(ts, last_strum)
-        t += dur
-    events.sort(key=lambda e: e[0])
+            last_strum = ts
+            available = ts + click
+        t = pa.checked_number(t + dur, "曲谱总时长")
     return events
 
 
@@ -470,30 +546,99 @@ def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None):
 # 二、和弦坐标（校准结果）
 # ============================================================
 
+def _hexagon(cx, cy, dx, dy):
+    """从中心到上扇区的向量顺时针旋转，每次 60°，只在输出时取整。"""
+    points = []
+    for i in range(6):
+        angle = i * math.pi / 3
+        c, s = math.cos(angle), math.sin(angle)
+        points.append([round(cx + dx * c - dy * s), round(cy + dx * s + dy * c)])
+    if len({tuple(p) for p in points}) != 6:
+        raise ValueError("扇区间距过小，请重新记录上方和下方。")
+    return points
+
+
+def hexagon_from_two_points(top, bottom):
+    x1, y1 = top
+    x2, y2 = bottom
+    if y2 <= y1:
+        raise ValueError("请先记录上方，再记录下方。下方点需要低于上方点。")
+    return _hexagon((x1 + x2) / 2, (y1 + y2) / 2, (x1 - x2) / 2, (y1 - y2) / 2)
+
+
+def estimate_wheel(rect):
+    if not rect or min(rect[2:]) <= 0:
+        raise ValueError("无法读取游戏客户区，请恢复游戏窗口并核对标题。")
+    left, top, w, h = rect
+    points = _hexagon(left + 0.7105 * w, top + 0.434 * h, 0, -0.171 * h)
+    relative_positions(points, rect)  # 拒绝最小化、过窄等无效客户区
+    return points
+
+
+def relative_positions(points, rect):
+    """绝对像素 -> 客户区比例。绝对位置始终保留，旧文件可继续使用。"""
+    left, top, w, h = rect
+    if w <= 0 or h <= 0:
+        raise ValueError("游戏客户区大小无效。")
+    result = [[(x - left) / w, (y - top) / h] for x, y in points]
+    if not all(0 <= value < 1 for pair in result for value in pair):
+        raise ValueError("扇区超出游戏客户区，请核对游戏窗口和鼠标位置。")
+    return result
+
+
+def absolute_positions(relative, rect):
+    left, top, w, h = rect
+    return [[left + min(w - 1, round(rx * w)), top + min(h - 1, round(ry * h))]
+            for rx, ry in relative]
+
+
 def _pixel_pair(value):
     return isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
 
 
-def _validate_screen(screen):
+def _validate_geometry(entry):
+    screen = entry.get("screen")
     if screen is not None and (not _pixel_pair(screen) or min(screen) <= 0):
-        raise ValueError(f"校准文件的屏幕分辨率无效：{CHORDS_FILE}")
+        raise ValueError("校准文件的屏幕分辨率无效。")
+    desktop = entry.get("virtual_desktop")
+    if desktop is not None and (not isinstance(desktop, list) or len(desktop) != 4
+                                or not all(type(n) is int for n in desktop) or min(desktop[2:]) <= 0):
+        raise ValueError("校准文件的虚拟桌面范围无效。")
+
+
+def _valid_relative(value):
+    return (isinstance(value, list) and len(value) == 6
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and all(type(n) in (float, int) and 0 <= n < 1 for n in pair)
+                    for pair in value))
 
 
 def load_chords():
     """只读取实际校准文件。首次运行或删除后保持空页，不自动套用示例。"""
-    if not os.path.isfile(CHORDS_FILE):
+    return _read_chords(CHORDS_FILE)
+
+
+def _read_chords(path):
+    if not os.path.isfile(path):
         return {"pages": {}}
-    with open(CHORDS_FILE, encoding="utf-8-sig") as f:
-        data = json.load(f)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        # json.load 会接受 NaN、Infinity 和孤立代理项。草稿将保留扩展字段，
+        # 因此读入时就检查它能否按保存格式写回，避免重新校准后仍然无法保存。
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("校准文件损坏，请重新校准圆盘。") from exc
     if not isinstance(data, dict) or not isinstance(data.get("pages", {}), dict):
-        raise ValueError(f"校准文件格式错误：{CHORDS_FILE}")
+        raise ValueError("校准文件格式错误，请重新校准圆盘。")
+    data.pop("_fallback_for", None)
     data.setdefault("pages", {})
-    _validate_screen(data.get("screen"))
+    _validate_geometry(data)
 
     # 旧格式 {页码: {名字: [x,y]}} -> 新格式 {页码: {"names": [...], "pos": [[x,y] x6]}}
     for key, val in list(data["pages"].items()):
-        if not isinstance(val, dict):
-            raise ValueError(f"校准文件第 {key} 页格式错误：{CHORDS_FILE}")
+        if key not in FRET_PAGES or not isinstance(val, dict):
+            raise ValueError(f"校准文件第 {key} 页格式错误。")
         if "pos" not in val:
             pos = [None] * len(WHEEL_ORDER)
             for name, xy in val.items():
@@ -505,40 +650,69 @@ def load_chords():
                 pos[idx] = xy
             val = data["pages"][key] = {"names": list(val), "pos": pos}
         val.setdefault("names", [])
-        _validate_screen(val.get("screen"))
+        _validate_geometry(val)
         slots = val["pos"]
-        if (not isinstance(slots, list) or len(slots) > len(WHEEL_ORDER)
+        if (not isinstance(val["names"], list) or not all(isinstance(n, str) for n in val["names"])
+                or not isinstance(slots, list) or len(slots) > len(WHEEL_ORDER)
                 or any(xy is not None and not _pixel_pair(xy) for xy in slots)):
-            raise ValueError(f"校准文件第 {key} 页坐标无效：{CHORDS_FILE}")
+            raise ValueError(f"校准文件第 {key} 页坐标无效。")
+        if "relative" in val and (not _valid_relative(val["relative"]) or len(slots) != 6 or not all(slots)):
+            raise ValueError(f"校准文件第 {key} 页相对坐标无效。")
+    if "wheel_page" in data and data["wheel_page"] not in calibrated_pages(data):
+        raise ValueError("校准文件的共用圆盘页无效。")
     return data
+
+
+def load_for_calibration(warn=print):
+    """损坏时允许从空页开始，用户选择保存前不改动原文件。"""
+    try:
+        return load_chords()
+    except ValueError as exc:
+        warn(f"{exc} 本次从空页开始，保存时将保留损坏的原文件或备份。")
+        return {"pages": {}}
+
+
+def _write_chords(target, data):
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    try:
+        _read_chords(target)
+    except ValueError:
+        # 只在明确保存时备份，不覆盖已有备份，也不改写用户取消的校准。
+        with open(target, "rb") as src, tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(target), prefix=os.path.basename(target) + ".", suffix=".bak",
+                delete=False) as backup:
+            backup.write(src.read())
+    pa.write_text_atomic(target, text)
 
 
 def save_chords(data):
     global CHORDS_FILE
-    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fallback = os.path.join(pa.default_state_dir(), "chords.json")
-    target = CHORDS_FILE
+    target = _preferred_file() if CHORDS_FILE == fallback else CHORDS_FILE
+    version = _file_version(target)
     # 旧源码配置仍可读取。首次保存时写入已忽略的副本，保留受版本控制的空页。
     folder = os.path.join(pa.app_root(), "guitar")
     if not getattr(sys, "frozen", False) and target == os.path.join(folder, "chords.json"):
         target = os.path.join(folder, "chords.local.json")
     if target != fallback:
         try:
-            pa.write_text_atomic(target, text)
+            _write_chords(target, data)
             CHORDS_FILE = target
             return
         except OSError:
-            # 探测后权限也可能变化，只有成功写入后才切换读取路径。
+            # ACL 拒绝实际写入时再切到用户目录。
             pass
     os.makedirs(os.path.dirname(fallback), exist_ok=True)
-    pa.write_text_atomic(fallback, text)
+    _write_chords(fallback, dict(data, _fallback_for=version) if version else data)
     CHORDS_FILE = fallback
 
 
-def page_slots(data, page):
+def page_slots(data, page, rect=None):
     entry = data.get("pages", {}).get(str(page))
     if not entry:
         return None
+    if rect and entry.get("relative"):
+        return absolute_positions(entry["relative"], rect)
     return entry.get("pos")
 
 
@@ -551,25 +725,34 @@ def _coordinate_sources(data, page, requested):
     pages = calibrated_pages(data)
     if not pages:
         return {}
+    if data.get("wheel_page") in pages:
+        return {str(p): data["wheel_page"] for p in requested}
     fallback = str(page) if str(page) in pages else pages[0]
     return {str(p): str(p) if str(p) in pages else fallback for p in requested}
 
 
-def coords_for(data, page, mode="chord", warn=print):
+def wheel_slots(data, page, rect=None):
+    """取实际使用页的六个扇区，包括只有一个名字的 Zero 页。"""
+    source = _coordinate_sources(data, page, [page]).get(str(page))
+    return page_slots(data, source, rect) if source else None
+
+
+def coords_for(data, page, mode="chord", warn=print, rect=None):
     """模式 -> {名字: (x, y)}。
 
     圆盘 6 个扇区的位置和页码、模式都无关（换页只是换名字表），
     所以拿任意一页校准好的坐标，就能给所有页的名字定位：
     跨页谱子里同一个 coords 字典要能同时查到第 1 页和第 2 页的和弦。
     """
+    validate_page(page, mode)
     table = FRET_PAGES if mode == "fret" else CHORD_PAGES
     sources = _coordinate_sources(data, page, table)
     source = sources.get(str(page))
     if source and str(page) != source and warn:
-        warn(f"注意：第 {page} 页还没校准，先用第 {source} 页的坐标兜底（位置可能不对）。")
+        warn(f"第 {page} 页共用第 {source} 页的圆盘坐标。")
     merged = {}
     for pkey, source in sources.items():
-        for name, xy in zip(table[pkey], page_slots(data, source)):
+        for name, xy in zip(table[pkey], page_slots(data, source, rect)):
             if xy:
                 merged.setdefault(name, xy)
     return merged
@@ -577,6 +760,32 @@ def coords_for(data, page, mode="chord", warn=print):
 
 def screen_size():
     return [USER32.GetSystemMetrics(0), USER32.GetSystemMetrics(1)]
+
+
+def with_calibration(data, page, mode, points, rect=None, *, shared=True):
+    """生成独立的待保存副本。保留旧页及其校准环境，GUI 新校准在所有页共用。"""
+    page = validate_page(page, mode)
+    points = [list(xy) for xy in points]
+    if len(points) != 6 or not all(_pixel_pair(xy) for xy in points):
+        raise ValueError("请记录完整的 6 个圆盘扇区。")
+    if any(duplicate_slots(points)):
+        raise ValueError("扇区坐标重复，请重新记录。")
+    pages = {key: dict(entry) for key, entry in data.get("pages", {}).items()}
+    for saved in pages.values():
+        for field in ("screen", "virtual_desktop"):
+            if data.get(field):
+                saved.setdefault(field, data[field])
+    geometry = {"screen": screen_size(), "virtual_desktop": virtual_desktop()}
+    entry = {"names": list(page_table(page, mode)), "pos": points, **geometry}
+    if rect:
+        entry["relative"] = relative_positions(points, rect)
+    pages[page] = entry
+    result = dict(data, pages=pages, **geometry)
+    if shared:
+        result["wheel_page"] = page
+    else:
+        result.pop("wheel_page", None)
+    return result
 
 
 def duplicate_slots(slots):
@@ -595,12 +804,16 @@ def duplicate_slots(slots):
 def calibration_warnings(data, page, used_pages):
     warnings = []
     current = screen_size()
+    desktop = virtual_desktop()
     sources = _coordinate_sources(data, page, used_pages)
     for source in sorted(set(sources.values())):
         saved = data["pages"][source].get("screen") or data.get("screen")
         if saved and current != saved:
             warnings.append(f"当前屏幕分辨率 {current[0]}×{current[1]} 与第 {source} 页校准时的 "
                             f"{saved[0]}×{saved[1]} 不一致。")
+        original = data["pages"][source].get("virtual_desktop") or data.get("virtual_desktop")
+        if original and desktop != original:
+            warnings.append(f"虚拟桌面范围已从 {original} 变为 {desktop}，请验证第 {source} 页的扇区。")
         for a, b in duplicate_slots(page_slots(data, source)):
             warnings.append(f"第 {source} 页「{WHEEL_ORDER[a]}」和「{WHEEL_ORDER[b]}」坐标重复。")
     return warnings
@@ -614,47 +827,50 @@ def _beep(freq=880, ms=120):
         pass
 
 
-def calibrate(page, names=None, mode="chord"):
-    labels = page_table(page, mode)
-    if not names:
-        if not labels:
-            print(f"第 {page} 页没有内置名字表，请把 6 个名字按“上→右上→右下→下→左下→左上”顺序写出来。")
-            return 1
-        names = labels
-    data = load_chords()
-    page_key = str(page)
-    entry = data["pages"].setdefault(page_key, {"names": [], "pos": [None] * 6})
-    entry["names"] = list(names)
-    entry.setdefault("pos", [None] * 6)
-    if len(entry["pos"]) < 6:
-        entry["pos"] += [None] * (6 - len(entry["pos"]))
+def calibrate(page, names=None, mode="chord", *, window=None):
+    page_key = validate_page(page, mode)
+    names = names or page_table(page, mode)
+    if len(names) != 6:
+        raise ValueError("校准应提供 6 个扇区名称。")
+    for name in names:
+        validate_page(page_key, mode, name)
+    data = load_for_calibration()
+    points = []
+    target = rect = None
 
     print(f"校准第 {page_key} 页（{MODE_NAMES.get(mode, mode)}模式）：进游戏、打开吉他界面。")
     print("扇区顺序：上方 → 右上 → 右下 → 下方 → 左下 → 左上。")
     print("每个 3 秒倒计时（有滴滴声），'叮' 一声时记录当前位置。")
     for i, name in enumerate(names):
-        sector = WHEEL_ORDER[i] if i < len(WHEEL_ORDER) else f"第 {i + 1} 个"
+        sector = WHEEL_ORDER[i]
         print(f"\n  >>> 现在把鼠标移到【{sector}】的「{name}」扇区，别动")
         for k in (3, 2, 1):
             print(f"      {k}…", end="", flush=True)
             _beep(440, 60)
             time.sleep(1)
+        if window:
+            hwnd = pa.foreground_hwnd()
+            if not hwnd or window.casefold() not in pa._win_title(hwnd).casefold():
+                raise RuntimeError("前台窗口不匹配，已取消校准，原文件未更改。")
+            if target is None:
+                target, rect = hwnd, client_rect(hwnd)
+            elif hwnd != target or (rect and client_rect(hwnd) != rect):
+                raise RuntimeError("游戏窗口已切换或移动，已取消校准，原文件未更改。")
         x, y = cursor_pos()
+        if rect:
+            relative_positions([(x, y)], rect)
         _beep()
-        entry["pos"][i] = [x, y]
+        points.append([x, y])
         print(f"  [OK] 「{name}」= ({x}, {y})")
         time.sleep(0.8)
-    # 旧文件只记录最近一次校准的分辨率。重校一页时保留其他页原有的尺寸。
-    if data.get("screen"):
-        for saved_page in data["pages"].values():
-            saved_page.setdefault("screen", data["screen"])
-    entry["screen"] = data["screen"] = screen_size()
+    data = with_calibration(data, page_key, mode, points, rect, shared=False)
+    data["pages"][page_key]["names"] = list(names)
     save_chords(data)
 
     print(f"\n已保存到 {CHORDS_FILE}（屏幕 {data['screen'][0]}x{data['screen'][1]}）")
-    for a, b in duplicate_slots(entry["pos"]):
-        print(f"警告：「{WHEEL_ORDER[a]}」和「{WHEEL_ORDER[b]}」坐标重复，建议重新校准。")
-    print("提示：换分辨率/窗口大小需要重新校准；建议用窗口化或无边框窗口校准。")
+    print("已同时保存相对坐标，圆盘可以跟随游戏窗口移动。" if rect else
+          "未取得游戏客户区，已保存绝对坐标。如需随窗口移动，请指定 --window 并保持游戏在前台。")
+    return 0
 
 
 def _print_table(mode, page=None):
@@ -668,21 +884,27 @@ def _print_table(mode, page=None):
 
 
 def print_mapping(page=None, mode="chord"):
+    if page is not None:
+        validate_page(page, mode)
     data = load_chords()
     if not calibrated_pages(data):
         print("还没有校准坐标。下面是游戏里的圆盘布局，校准前先对照一下：")
         _print_table(mode, page)
         if getattr(sys, "frozen", False):
-            print("\n请将游戏和工具的页码对齐，再点击「校准本页」。")
+            print("\n请点击「按窗口自动估算」或「2 点快速校准（上 + 下）」，验证后保存。")
         else:
             print("\n校准命令：python guitar_auto.py --calibrate 1")
         print("（两种模式共用坐标，校准一次即可。）")
         return
     if data.get("screen"):
         print(f"最近一次校准的屏幕：{data['screen'][0]}x{data['screen'][1]}")
+    if data.get("wheel_page"):
+        source = data["wheel_page"]
+        kind = "客户区相对坐标，保留绝对位置" if data["pages"][source].get("relative") else "绝对坐标"
+        print(f"和弦与品格的所有页共用第 {source} 页的校准（{kind}）。")
     print(f"\n圆盘布局（{MODE_NAMES.get(mode, mode)}模式，扇区按 上→右上→右下→下→左下→左上）：")
     _print_table(mode, page)
-    print("\n已校准坐标：")
+    print("\n已保存的绝对坐标：")
     for pkey, entry in data["pages"].items():
         if not isinstance(entry, dict):
             continue
@@ -699,35 +921,56 @@ def print_mapping(page=None, mode="chord"):
 # ============================================================
 
 class GuitarSender:
-    def __init__(self, coords, click_hold=0.02, page=None):
+    def __init__(self, coords, click_hold=0.02, page=None, *, hover=0.05, mode="chord"):
         self.coords = coords
-        self.click_hold = click_hold
-        self.page = int(page) if page not in (None, "") else None
+        self.click_hold = pa.checked_number(click_hold, "扫弦按住时长")
+        self.hover = max(MIN_HOVER, pa.checked_number(hover, "悬停延时", allow_zero=True))
+        self.mode = mode
+        self.page = int(validate_page(page, mode)) if page not in (None, "") else None
         self._kb = None
+        self._window = None
+        self._stop = threading.Event()
+
+    def bind_window(self, data, page, hwnd, warn=print):
+        """仅对已确认的窗口使用比例坐标。每次移动时重新读取客户区。"""
+        if any(entry.get("relative") for entry in data["pages"].values()):
+            self._window = (data, page, hwnd, warn)
+            self._last_rect = False
+
+    def _position(self, name):
+        if self._window:
+            data, page, hwnd, warn = self._window
+            rect = client_rect(hwnd)
+            if rect != self._last_rect:
+                if not rect and warn:
+                    warn("无法读取游戏客户区，改用已保存的绝对坐标。")
+                self.coords = coords_for(data, page, self.mode, warn=None, rect=rect)
+                self._last_rect = rect
+        return self.coords.get(name)
 
     def _click(self, direction):
         down, up = ((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) if direction == "up"
                     else (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP))
         send_mouse(down)
         try:
-            time.sleep(self.click_hold)
+            pa._sleep_until(time.perf_counter() + self.click_hold, self._stop)
         finally:
             send_mouse(up)
 
-    def _tap(self, key, hold=0.05, gap=0.14):
+    def _tap(self, key, hold=FLIP_HOLD, gap=FLIP_GAP):
         """按一下键盘（R/T 翻页）。"""
         if self._kb is None:
             self._kb = pa.Sender()
         self._kb.key_down(key)
         try:
-            time.sleep(hold)
+            self._stop.wait(hold)
         finally:
             self._kb.key_up(key)
-        time.sleep(gap)
+        self._stop.wait(gap)
 
-    def _switch_to(self, page, stop_evt):
+    def _switch_to(self, page, stop_evt, guard=None):
         """当前页 -> 目标页：往前按 T，往回按 R，差几页就按几次。"""
-        target = int(page)
+        target = int(validate_page(page, self.mode))
         if self.page is None:
             self.page = target
             return
@@ -738,20 +981,48 @@ class GuitarSender:
         for _ in range(abs(steps)):
             if stop_evt.is_set():
                 return
+            if guard:
+                guard()
+                if stop_evt.is_set():
+                    return
             self._tap(key)
             self.page += 1 if steps > 0 else -1
 
     def play_events(self, events, speed, stop_evt, guard=None, on_progress=None):
+        self._stop = stop_evt
+        hover_until = None
+        selected = None
         for _t, kind, val in pa.scheduled_events(
                 events, speed, stop_evt, guard=guard, on_progress=on_progress):
             if kind == "move":
-                pos = self.coords.get(val)
+                pos = self._position(val)
                 if not pos:
-                    raise RuntimeError(f"和弦「{val}」没有校准坐标，先运行 --calibrate")
+                    raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
                 set_cursor(*pos)
+                selected = pos
+                hover_until = time.perf_counter() + self.hover
             elif kind == "switch":
-                self._switch_to(val, stop_evt)
+                self._switch_to(val, stop_evt, guard)
             else:
+                if self._window:
+                    # 同一和弦可能扫很多次。两次扫弦之间移动了窗口也要跟随。
+                    pos = self._position(val)
+                    if not pos:
+                        raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
+                    if pos != selected:
+                        set_cursor(*pos)
+                        selected = pos
+                        hover_until = time.perf_counter() + self.hover
+                # 系统翻页或移动可能比预定时间更慢。确保光标实际到达后仍有悬停时间。
+                if hover_until is not None:
+                    pa._sleep_until(hover_until, stop_evt)
+                    hover_until = None
+                    if stop_evt.is_set():
+                        return
+                    if guard:
+                        guard()
+                        if stop_evt.is_set():
+                            return
                 self._click("down" if kind == "down" else "up")
 
 
@@ -834,19 +1105,27 @@ D:4
 
 def main(argv=None):
     cli_common.configure_utf8()
+    try:
+        return _main(argv)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"操作失败：{exc}")
+        return 1
+
+
+def _main(argv):
     ap = argparse.ArgumentParser(description="异环吉他自动弹奏（和弦 / 品格圆盘）")
     ap.add_argument("song", nargs="?", help="圆盘谱 .txt 或用于配和弦的 MIDI")
     ap.add_argument("--pattern", help="覆盖谱子里的 pattern，如 D-DU-UDU")
     ap.add_argument("--mode", choices=MODES, default=None,
                     help="chord=和弦模式，fret=品格模式（默认按谱子里的 mode，没有就 chord）")
-    ap.add_argument("--page", help="用哪一页的校准数据（覆盖谱子里的 page）")
+    ap.add_argument("--page", help="游戏当前页，决定起始翻页次数。谱内每个名称仍须属于所声明的页。")
     ap.add_argument("--speed", type=float, default=1.0, help="整体速度倍率")
     ap.add_argument("--countdown", type=float, default=3.0, help="开始前倒计时秒数")
     ap.add_argument("--hover", type=float, default=0.05, help="换和弦后等悬停生效的秒数，默认 0.05")
     ap.add_argument("--switch-lead", type=float, default=0.45,
                     help="换页提前量：提前多少秒按 R/T，默认 0.45")
     ap.add_argument("--click-hold", type=float, default=0.02, help="鼠标按下保持秒数，默认 0.02")
-    ap.add_argument("--window", default=None, help="前台窗口标题包含这个子串才弹")
+    ap.add_argument("--window", default=None, help="只在匹配的前台窗口演奏或校准，校准时同时记录客户区相对位置")
     ap.add_argument("--ignore-focus", action="store_true", help="不检查前台窗口")
     ap.add_argument("--dry-run", action="store_true", help="只打印时间轴，不动鼠标")
     ap.add_argument("--loop", action="store_true", help="循环播放，F12 停止")
@@ -859,6 +1138,9 @@ def main(argv=None):
                     help="把 MIDI 自动配出的和弦保存成曲谱文本（也可只看不弹）")
     ap.add_argument("--self-test", action="store_true", help="跑内置逻辑自测")
     args = cli_common.parse_playback_args(ap, argv)
+    is_midi = bool(args.song and args.song.lower().endswith((".mid", ".midi")))
+    if args.page is not None and (args.mode or not args.song or is_midi):
+        validate_page(args.page, args.mode or "chord")
 
     if args.self_test:
         return 0 if self_test() else 1
@@ -866,15 +1148,17 @@ def main(argv=None):
     if args.calibrate:
         page = args.calibrate[0]
         names = args.calibrate[1:] or None
-        return calibrate(page, names, args.mode or "chord")
+        return calibrate(page, names, args.mode or "chord", window=None if args.ignore_focus else args.window)
 
     if args.mapping is not None:
         print_mapping(args.mapping or None, args.mode or "chord")
         return 0
 
     if args.click_test:
+        mode = args.mode or "chord"
+        page = validate_page(args.page or "1", mode, args.click_test)
         data = load_chords()
-        coords = coords_for(data, args.page or "1", args.mode or "chord")
+        coords = coords_for(data, page, mode)
         if not coords:
             print("还没有校准坐标。先运行：python guitar_auto.py --calibrate 1")
             return 1
@@ -888,7 +1172,10 @@ def main(argv=None):
             if not cli_common.countdown(3, stop, _beep):
                 return 0
             events = [(0, "move", args.click_test), (0.2, "down", args.click_test)]
-            GuitarSender(coords).play_events(events, 1.0, stop, guard=pa._focus_guard(args))
+            target = pa.foreground_hwnd()
+            sender = GuitarSender(coords, mode=mode, click_hold=args.click_hold, hover=args.hover)
+            sender.bind_window(data, page, target)
+            sender.play_events(events, 1.0, stop, guard=pa._focus_guard(args, target))
             if stop.is_set():
                 return 0
         except RuntimeError as e:
@@ -902,7 +1189,6 @@ def main(argv=None):
     if not args.song:
         ap.print_help()
         return 2
-    is_midi = args.song.lower().endswith((".mid", ".midi"))
     try:
         if is_midi:
             if (args.mode or "chord") == "fret":
@@ -918,7 +1204,7 @@ def main(argv=None):
                 pa.write_text_atomic(args.to_sheet, text)
                 print(f"和弦谱已保存：{args.to_sheet}")
         else:
-            sheet = read_sheet(args.song)
+            sheet = read_sheet(args.song, default_mode=args.mode or "chord")
     except Exception as e:
         print(f"读取谱子失败：{e}")
         return 1
@@ -932,12 +1218,15 @@ def main(argv=None):
         sheet.page = "1"
 
     def events_from(page):
-        result = build_events(sheet, args.hover, args.switch_lead, start_page=page)
+        result = build_events(sheet, args.hover, args.switch_lead, start_page=page,
+                              speed=args.speed, click_hold=args.click_hold)
         if args.limit:
             result = [e for e in result if e[0] <= args.limit] or result[:1]
         return result
 
     events = events_from(sheet.page)
+    if not events:
+        raise ValueError("当前曲谱没有可执行的动作。")
     beats = sum(b for _n, b, _p in sheet.blocks)
     switches = sum(1 for _t, k, _v in events if k == "switch")
     extra = f"，含 {switches} 次翻页" if switches else ""
@@ -967,8 +1256,11 @@ def main(argv=None):
     try:
         if not cli_common.countdown(args.countdown, stop):
             return 0
-        guard = pa._focus_guard(args)
-        sender = GuitarSender(coords, click_hold=args.click_hold, page=sheet.page or "1")
+        target = pa.foreground_hwnd()
+        guard = pa._focus_guard(args, target)
+        sender = GuitarSender(coords, click_hold=args.click_hold, page=sheet.page,
+                              hover=args.hover, mode=sheet.mode)
+        sender.bind_window(data, sheet.page, target)
         while not stop.is_set():
             sender.play_events(events, args.speed, stop, guard=guard)
             if not args.loop or stop.is_set():

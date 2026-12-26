@@ -1,6 +1,7 @@
 """从仓库根目录运行 python tests/test_launcher.py，无需游戏或真实键鼠输入。"""
 
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -31,7 +32,7 @@ class PlaybackSafetyTests(unittest.TestCase):
             for mode in ("piano", "keys", "wheel"):
                 stop, sender = threading.Event(), mock.Mock()
                 with self.subTest(mode=mode, progress=progress is not None), \
-                        mock.patch.object(self.pa, "_sleep_until", side_effect=lambda _: stop.set()), \
+                        mock.patch.object(self.pa, "_sleep_until", side_effect=lambda _, evt: evt.set()), \
                         mock.patch.object(self.ga, "set_cursor") as move, \
                         mock.patch.object(self.ga, "send_mouse") as mouse:
                     if mode == "wheel":
@@ -67,12 +68,12 @@ class PlaybackSafetyTests(unittest.TestCase):
                 mock.patch.object(self.gk, "Sender") as factory, contextlib.redirect_stdout(io.StringIO()):
             sender = factory.return_value
             sender.key_down.side_effect = lambda _: listeners[0].set()
-            self.assertEqual(self.gk.main(["--key-test", "Z", "--countdown", "0"]), 0)
-            sender.key_down.assert_called_once_with("Z")
+            self.assertEqual(self.gk.main(["--key-test", "l", "--countdown", "0"]), 0)
+            sender.key_down.assert_called_once_with("L")
             sender.release_all.assert_called_once()
 
         stop = threading.Event()
-        wheel = self.ga.GuitarSender({}, click_hold=0)
+        wheel = self.ga.GuitarSender({}, click_hold=0.001)
         with mock.patch.object(self.ga, "send_mouse", side_effect=lambda _: stop.set()) as mouse:
             wheel.play_events([(0, "down", "G"), (0, "up", "G")], 1, stop)
         self.assertEqual(mouse.call_args_list, [mock.call(self.ga.MOUSEEVENTF_RIGHTDOWN),
@@ -80,7 +81,7 @@ class PlaybackSafetyTests(unittest.TestCase):
 
     def test_dry_run_rejects_tests_and_calibration_before_input(self):
         for module, flags in (
-            (self.pa, ["--self-test"]), (self.gk, ["--key-test", "Z"]),
+            (self.pa, ["--self-test"]), (self.gk, ["--key-test", "L"]),
             (self.ga, ["--click-test", "G"]), (self.ga, ["--calibrate", "1"]),
             (self.gk, ["--self-test"]), (self.ga, ["--self-test"]),
         ):
@@ -112,10 +113,184 @@ class PlaybackSafetyTests(unittest.TestCase):
                 (self.pa, ["--self-test"]),
                 (self.gk, [str(ROOT / "piano/scores/twinkle.txt")]),
                 (self.ga, [str(ROOT / "guitar/songs/example.txt")]),
-                (self.gk, ["--key-test", "Z"]), (self.ga, ["--click-test", "G"]),
+                (self.gk, ["--key-test", "L"]), (self.ga, ["--click-test", "G"]),
             ):
                 with self.subTest(module=module.__name__, argv=argv):
                     self.assertEqual(module.main(argv), 0)
+
+
+class PrivilegeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.piano, cls.guitar = launcher.load_guis()
+        cls.ui, cls.pa = cls.piano.ui, cls.piano.pa
+
+    def test_token_elevation_and_handle_cleanup(self):
+        kernel, adv = mock.Mock(), mock.Mock()
+        handle, token = 0x100000044, 0x100000066
+        kernel.OpenProcess.return_value = handle
+
+        def open_token(process, access, ptr):
+            self.assertEqual((process, access), (handle, 8))
+            ptr._obj.value = token
+            return True
+
+        adv.OpenProcessToken.side_effect = open_token
+        for result in (True, False, None):
+            def query(h, info, ptr, length, returned):
+                self.assertEqual((h.value, info, length), (token, 20, 4))
+                if result is None:
+                    return False
+                ptr._obj.value = int(result)
+                returned._obj.value = 4
+                return True
+
+            adv.GetTokenInformation.side_effect = query
+            with self.subTest(result=result), mock.patch.object(ctypes, "WinDLL", side_effect=[kernel, adv]):
+                self.assertIs(self.pa.is_elevated(1234), result)
+            kernel.OpenProcess.assert_called_with(0x1000, False, 1234)
+            self.assertIs(kernel.OpenProcess.restype, ctypes.wintypes.HANDLE)
+            self.assertEqual(kernel.CloseHandle.call_count, 2)
+            self.assertEqual(kernel.CloseHandle.call_args_list[0].args[0].value, token)
+            kernel.CloseHandle.assert_called_with(handle)
+            kernel.reset_mock()
+
+    def test_denied_process_token_and_unknown_target(self):
+        kernel, adv = mock.Mock(), mock.Mock()
+        with mock.patch.object(ctypes, "WinDLL", side_effect=[kernel, adv] * 2):
+            kernel.OpenProcess.return_value = 0
+            self.assertIsNone(self.pa.is_elevated(9))
+            kernel.CloseHandle.assert_not_called()
+            kernel.OpenProcess.return_value = 17
+            adv.OpenProcessToken.return_value = False
+            self.assertIsNone(self.pa.is_elevated(9))
+            kernel.CloseHandle.assert_called_once_with(17)
+        with mock.patch.object(self.pa, "window_pid", side_effect=OSError):
+            self.assertIsNone(self.ui.window_elevation(5))
+        with mock.patch.object(self.pa, "is_elevated", return_value=True) as elevated, \
+                mock.patch.object(self.pa, "window_pid", return_value=987) as pid:
+            self.assertIs(self.ui.current_elevation(), True)
+            elevated.assert_called_with(os.getpid())
+            self.assertIs(self.ui.window_elevation(543), True)
+            pid.assert_called_with(543)
+            elevated.assert_called_with(987)
+
+    def test_relaunch_arguments_source_frozen_and_unicode(self):
+        folder = r"C:\便携 测试\含 空格"
+        for frozen in (True, False):
+            for mode in ("piano", "guitar"):
+                shell = mock.Mock()
+                exe = os.path.join(folder, "NTE-Auto-Music.exe" if frozen else r"Python 安装\python.exe")
+                with self.subTest(frozen=frozen, mode=mode), \
+                        mock.patch.object(sys, "frozen", frozen, create=True), \
+                        mock.patch.object(sys, "executable", exe), \
+                        mock.patch.object(sys, "argv", ["tool", "--loop", "private file.mid"]), \
+                        mock.patch.object(self.pa, "app_root", return_value=folder), \
+                        mock.patch.object(ctypes, "WinDLL", return_value=shell):
+                    self.assertTrue(self.ui.relaunch_as_admin(mode, 321))
+                shell.ShellExecuteExW.assert_called_once()
+                info = shell.ShellExecuteExW.call_args.args[0]._obj
+                self.assertEqual(info.cbSize, ctypes.sizeof(self.ui._ShellExecuteInfo))
+                self.assertEqual((info.hwnd, info.lpVerb, info.lpFile), (321, "runas", exe))
+                self.assertEqual(info.lpDirectory, folder)
+                prefix = "" if frozen else f'"{folder}\\launcher.py" '
+                self.assertEqual(info.lpParameters, prefix + "--" + mode)
+        with self.assertRaises(ValueError):
+            self.ui.relaunch_as_admin("piano --loop")
+
+    def test_shell_cancel_and_failure(self):
+        shell = mock.Mock()
+        shell.ShellExecuteExW.return_value = False
+        with mock.patch.object(ctypes, "WinDLL", return_value=shell), \
+                mock.patch.object(ctypes, "get_last_error", side_effect=[1223, 5]):
+            self.assertFalse(self.ui.relaunch_as_admin("guitar"))
+            with self.assertRaises(OSError) as error:
+                self.ui.relaunch_as_admin("piano")
+            self.assertEqual(error.exception.winerror, 5)
+
+    def test_privilege_decision_matrix(self):
+        for own in (False, True, None):
+            for target in (False, True, None):
+                log = mock.Mock()
+                with self.subTest(own=own, target=target), \
+                        mock.patch.object(self.ui, "window_elevation", return_value=target), \
+                        mock.patch.object(self.ui, "relaunch_as_admin", side_effect=AssertionError):
+                    if own is False and target is True:
+                        with self.assertRaisesRegex(self.ui.ElevationRequired, "UIPI"):
+                            self.ui.check_privilege(111, own, log)
+                    else:
+                        self.ui.check_privilege(111, own, log)
+                    if None in (own, target):
+                        self.assertIn("无法确认", log.call_args.args[0])
+                    else:
+                        log.assert_not_called()
+
+    def test_explicit_restart_button_cancel_decline_and_success(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        log, close = mock.Mock(), mock.Mock()
+        for state in (False, True, None):
+            with mock.patch.object(self.ui, "current_elevation", return_value=state):
+                bar = self.ui.PrivilegeBar(root, "piano", log, close)
+            self.assertEqual(bar.button.instate(["disabled"]), state is True)
+            self.assertEqual(bar.button["text"], "已是管理员" if state else "以管理员身份重启（UAC）")
+            bar.set_busy(True)
+            self.assertTrue(bar.button.instate(["disabled"]))
+            bar.set_busy(False)
+        with mock.patch.object(self.ui, "relaunch_as_admin", side_effect=[False, OSError("拒绝"), True]) as launch, \
+                mock.patch.object(self.ui, "messagebox") as msg:
+            msg.askyesno.return_value = False
+            bar.prompt()
+            self.assertIn("UIPI", msg.askyesno.call_args.args[1])
+            self.assertEqual(msg.askyesno.call_args.kwargs["default"], "no")
+            launch.assert_not_called()
+            bar.button.invoke()
+            self.assertIn("取消", log.call_args.args[0])
+            bar.button.invoke()
+            msg.showerror.assert_called_once()
+            close.assert_not_called()
+            self.assertTrue(root.winfo_exists())
+            msg.askyesno.return_value = True
+            bar.prompt()
+            close.assert_called_once_with()
+            self.assertEqual(launch.call_count, 3)
+
+    def test_both_guis_stop_before_sender_and_prompt_on_main_thread(self):
+        for gui in (self.piano, self.guitar):
+            root = tk.Tk()
+            root.withdraw()
+            with self.subTest(gui=gui.__name__), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(self.ui, "current_elevation", return_value=False), \
+                    mock.patch.object(self.ui, "window_elevation", return_value=True), \
+                    mock.patch.object(self.ui, "check_playback_window", return_value=345), \
+                    mock.patch.object(self.pa, "start_panic"), \
+                    mock.patch.object(self.pa, "_make_sender", side_effect=AssertionError), \
+                    mock.patch.object(self.guitar.gk, "Sender", side_effect=AssertionError), \
+                    mock.patch.object(self.ui, "relaunch_as_admin", side_effect=AssertionError), \
+                    mock.patch.object(self.ui.messagebox, "askyesno", return_value=False) as ask:
+                app = gui.App(root, recent_path=str(Path(folder, "recent.json")))
+                app.window_title.set("测试")
+                app.countdown.set(0)
+                calls = []
+
+                def decline(*args, **kwargs):
+                    calls.append(threading.current_thread())
+                    root.after(0, root.quit)
+                    return False
+
+                ask.side_effect = decline
+                root.after(0, app.start)
+                timeout = root.after(3000, root.quit)
+                root.mainloop()
+                root.after_cancel(timeout)
+                try:
+                    self.assertEqual(calls, [threading.main_thread()])
+                    self.assertFalse(app.playing)
+                    self.assertIn("UIPI", app.logbox.get("1.0", "end"))
+                    self.assertTrue(root.winfo_exists())
+                finally:
+                    app.on_close()
 
 
 class LauncherTests(unittest.TestCase):
@@ -228,8 +403,8 @@ class LauncherTests(unittest.TestCase):
                 [sys.executable, str(ROOT / "launcher.py"), "--self-check"],
                 cwd=tmp, env=env, capture_output=True, encoding="utf-8", timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(launcher.VERSION, "1.0.1")
-            self.assertEqual(result.stdout.strip(), f"[OK] {launcher.TITLE} v1.0.1 离线自检通过")
+            self.assertEqual(launcher.VERSION, "1.0.2")
+            self.assertEqual(result.stdout.strip(), f"[OK] {launcher.TITLE} v1.0.2 离线自检通过")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
@@ -299,6 +474,7 @@ class LauncherTests(unittest.TestCase):
 
 class ResourceTests(unittest.TestCase):
     def setUp(self):
+        self.python = sys.executable
         self.piano, self.guitar = launcher.load_guis()
         self.pa, self.ga = self.piano.pa, self.guitar.ga
         tmp = tempfile.TemporaryDirectory()
@@ -372,7 +548,7 @@ class ResourceTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.ga.print_mapping("1")
-            self.assertIn("校准本页", output.getvalue())
+            self.assertIn("2 点快速校准", output.getvalue())
             self.assertNotIn("python guitar_auto.py", output.getvalue())
             for invalid in ({"pages": []}, {"screen": [100]}, {"pages": {"1": {"pos": [[1]]}}},
                             {"pages": {"1": {"pos": [["not a pixel", 2]]}}}):
@@ -392,9 +568,34 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(self.ga.load_chords(), data)
             self.assertEqual(self.fallback.read_text(encoding="utf-8"), "{}")
 
-    def test_read_only_and_late_permission_denial(self):
-        with mock.patch.object(os, "access", return_value=False):
-            self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
+    def test_import_self_check_and_read_only_ops_never_probe_for_writes(self):
+        self.fallback.parent.mkdir(parents=True)
+        self.fallback.write_text('{"pages": {}}', encoding="utf-8")
+        code = r"""
+import os, sys
+def forbid_write(event, args):
+    if event == "open":
+        path, mode, flags = args
+        if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND):
+            raise AssertionError(f"unexpected write {path!r} {mode!r}")
+    if event in ("os.mkdir", "os.remove", "os.rename", "tempfile.mkstemp"):
+        raise AssertionError(f"unexpected {event}")
+sys.addaudithook(forbid_write)
+import launcher
+assert launcher.main(["--self-check"]) == 0
+ga = launcher.load_guis()[1].ga
+ga.resolve_chords_file()
+ga.load_chords()
+ga.print_mapping("1")
+assert ga.main(["guitar/songs/example.txt", "--dry-run"]) == 0
+"""
+        result = subprocess.run([self.python, "-B", "-c", code], cwd=ROOT, capture_output=True,
+                                encoding="utf-8", env=dict(os.environ, PYTHONUTF8="1"), timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("离线自检通过", result.stdout)
+        self.assertEqual(self.fallback.read_text(encoding="utf-8"), '{"pages": {}}')
+
+    def deny_portable_write(self):
         real_write = self.pa.write_text_atomic
 
         def deny_portable(path, text):
@@ -402,15 +603,33 @@ class ResourceTests(unittest.TestCase):
                 raise PermissionError("read only")
             real_write(path, text)
 
-        with mock.patch.object(self.ga, "CHORDS_FILE", str(self.chords)), \
-                mock.patch.object(self.pa, "write_text_atomic", side_effect=deny_portable):
+        return mock.patch.object(self.pa, "write_text_atomic", side_effect=deny_portable)
+
+    def test_read_only_and_late_permission_denial(self):
+        with mock.patch.object(os, "access", return_value=False):
+            self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
+        with mock.patch.object(self.ga, "CHORDS_FILE", str(self.chords)), self.deny_portable_write():
             data = {"pages": {}, "screen": [1280, 720]}
             self.ga.save_chords(data)
             self.assertEqual(Path(self.ga.CHORDS_FILE), self.fallback)
             self.assertEqual(self.ga.load_chords(), data)
             self.assertEqual(json.loads(self.chords.read_text(encoding="utf-8")), {"pages": {}})
-        with mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=PermissionError):
+        with mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError):
             self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
+            self.chords.write_text('{"pages": {}, "screen": [800, 600]}', encoding="utf-8")
+            self.assertEqual(Path(self.ga.resolve_chords_file()), self.chords)
+
+    def test_missing_portable_file_and_first_save_denied(self):
+        self.chords.unlink()
+        data = {"pages": {}, "screen": [1280, 720]}
+        with mock.patch.object(self.ga, "CHORDS_FILE", str(self.chords)), self.deny_portable_write():
+            self.ga.save_chords(data)
+            self.assertFalse(self.chords.exists())
+            self.assertEqual(Path(self.ga.CHORDS_FILE), self.fallback)
+            self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
+            self.assertEqual(self.ga.load_chords(), data)
+            self.chords.write_text('{"pages": {}}', encoding="utf-8")
+            self.assertEqual(Path(self.ga.resolve_chords_file()), self.chords)
 
 
 if __name__ == "__main__":

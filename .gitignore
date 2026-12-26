@@ -13,6 +13,7 @@ dist/
 .DS_Store
 Thumbs.db
 
-# 本机圆盘校准、实机检查截图和报告。
+# 本机圆盘校准、损坏文件的备份和实机检查报告。
 /guitar/_check/
 /guitar/chords.local.json
+/guitar/chords*.json.*.bak

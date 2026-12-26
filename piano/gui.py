@@ -92,6 +92,9 @@ class App:
         self.scan_btn = ttk.Button(row, text="扫描窗口", command=self.scan_windows)
         self.scan_btn.pack(side="left")
 
+        self.privileges = ui.PrivilegeBar(frm, "piano", self.log, self.on_close)
+        self.privileges.row.pack(fill="x", padx=8, pady=3)
+
         row = ttk.Frame(frm)
         row.pack(fill="x", **pad)
         ttk.Checkbutton(row, text="长音按实际时长", variable=self.sustain).pack(side="left", padx=(0, 8))
@@ -231,16 +234,16 @@ class App:
             return
         p, timeline, base = got
         timeline, base = self._prepare(p, timeline, base)
-        self._remember(p)
         if not self.playing:
             try:
-                speed = self.speed.get()
+                speed = pa.checked_number(self.speed.get(), "速度")
                 actions = pa.build_actions(timeline, base, self.hold.get(), self.sustain.get())
-                if speed <= 0 or not math.isfinite(speed):
-                    raise ValueError
-                self._set_progress(0.0, actions[-1][0] / speed)
-            except (tk.TclError, ValueError):
+                self._set_progress(0.0, pa.checked_number(actions[-1][0] / speed, "演奏时长"))
+            except (tk.TclError, ValueError, OverflowError) as exc:
                 self._set_progress(0.0, 0.0)
+                messagebox.showerror("参数无效", f"请检查速度与按键时长。\n{exc}")
+                return
+        self._remember(p)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
@@ -258,9 +261,19 @@ class App:
                 self.root.after(0, self.logbox.yview_moveto, 0)  # 新手首次打开时从时间零点开始看
 
     def show_mapping(self):
+        try:
+            base = self.base.get()
+        except tk.TclError:
+            messagebox.showerror("参数无效", "低音 1 应为整数 MIDI 音高。")
+            return
+        if self.path.get().strip():
+            got = self.load()
+            if not got:
+                return
+            base = self._effective_base(*got)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            pa.print_mapping(self.base.get())
+            pa.print_mapping(base)
         self.log("—— 键位表 ——")
         self.log(buf.getvalue().rstrip())
 
@@ -297,20 +310,23 @@ class App:
                 speed=self.speed.get(), humanize=self.humanize.get())
             hold = self.hold.get()
             if (not math.isfinite(args.speed) or args.speed <= 0 or args.countdown < 0
-                    or not math.isfinite(hold) or hold <= 0):
+                    or not math.isfinite(hold) or hold <= 0
+                    or not math.isfinite(args.humanize) or args.humanize < 0):
                 raise ValueError
-        except (tk.TclError, ValueError):
+            actions = pa.build_actions(timeline, base, hold, self.sustain.get())
+            total = pa.checked_number(actions[-1][0] / args.speed, "演奏时长")
+        except (tk.TclError, ValueError, OverflowError):
             messagebox.showerror("参数无效", "速度和按键时长必须大于 0，倒计时应为非负整数。")
             return
-        actions = pa.build_actions(timeline, base, hold, self.sustain.get())
         self._remember(p)
-        self._set_progress(0.0, actions[-1][0] / args.speed)
+        self._set_progress(0.0, total)
         folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
         self.log(f"—— 开始：{os.path.basename(p)}，{len(timeline)} 个音符"
                  + (f"（{folded} 个折叠）" if folded else "") + " ——")
 
         self.stop_evt = threading.Event()
         self.playing = True
+        self.privileges.set_busy(True)
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         t = threading.Thread(target=self._run, args=(actions, args), daemon=True)
@@ -332,10 +348,8 @@ class App:
                 return
 
             target = ui.check_playback_window(args.window)
-
-            def guard():
-                if ui.check_playback_window(args.window) != target:
-                    raise RuntimeError("前台窗口已切换，演奏已停止。")
+            ui.check_privilege(target, self.privileges.elevated, self.log)
+            guard = ui.foreground_guard(args.window, target)
 
             # 兼容模式也只发给刚核验的前台窗口，避免另一个同名窗口收到输入。
             sender = pa._make_sender(args, hwnd=target)
@@ -346,7 +360,7 @@ class App:
                 result = None
         except RuntimeError as exc:
             self.log(str(exc))
-            result = str(exc)
+            result = exc
         except Exception:
             self.log("弹奏失败：\n" + traceback.format_exc())
             result = "弹奏失败，请检查日志。"
@@ -358,13 +372,16 @@ class App:
 
     def _done(self, result=None):
         self.playing = False
-        self.status.set(result or "弹奏结束。")
+        self.privileges.set_busy(False)
+        self.status.set(str(result) if result else "弹奏结束。")
         if result is not None:
             self._set_progress(0.0, 0.0)
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         if self.closing:
             self.root.destroy()
+        elif isinstance(result, ui.ElevationRequired):
+            self.privileges.prompt()
 
     def stop(self):
         self.stop_evt.set()

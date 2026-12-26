@@ -48,10 +48,13 @@ if __package__:
 else:
     import cli_common
 
+checked_number = cli_common.checked_number
+
 
 def format_duration(seconds: float) -> str:
     """以整秒显示时长，分钟累计，不在一小时处归零。"""
-    whole = max(0, int(seconds)) if math.isfinite(seconds) else 0
+    # 消除累加拍长导致的 28.999999999999996 等误差，正常小数仍向下取整。
+    whole = max(0, int(round(seconds, 9))) if math.isfinite(seconds) else 0
     minutes, seconds = divmod(whole, 60)
     return f"{minutes:02d}:{seconds:02d}"
 
@@ -181,10 +184,10 @@ def key_for(midi: int, base: int):
 def fit_range(midi: int, base: int) -> int:
     """超出 3 个八度的音符按八度折叠进音域，保持音名不变"""
     top = base + 35
-    while midi < base:
-        midi += 12
-    while midi > top:
-        midi -= 12
+    if midi < base:
+        return base + (midi - base) % 12
+    if midi > top:
+        return top - (top - midi) % 12
     return midi
 
 
@@ -304,8 +307,8 @@ def _tempo_fn(division, tempos):
     return at
 
 
-def read_midi(path):
-    """返回 [(开始秒, 时长秒, 音高), ...]"""
+def read_midi_ticks(path):
+    """返回每拍 tick 数、速度事件和 (起始 tick, 结束 tick, 音高)，不拉长短音。"""
     with open(path, "rb") as src:
         data = src.read()
     if len(data) < 14 or data[:4] != b"MThd":
@@ -313,6 +316,8 @@ def read_midi(path):
     _fmt, ntrk, division = struct.unpack(">HHH", data[8:14])
     if division & 0x8000:
         raise ValueError("暂不支持 SMPTE 时间格式的 MIDI")
+    if not division:
+        raise ValueError("MIDI 每拍 tick 数必须大于 0。")
 
     pos = 14
     tracks = []
@@ -333,7 +338,8 @@ def read_midi(path):
         for tick, kind, a, b, _c in events:
             if kind == "meta":
                 if a == 0x51 and len(b) == 3:
-                    tempos.append((tick, (b[0] << 16) | (b[1] << 8) | b[2]))
+                    us = checked_number(int.from_bytes(b, "big"), "MIDI 每拍微秒数")
+                    tempos.append((tick, us))
                 continue
             hi, ch, d = a, b, _c
             if hi not in (0x80, 0x90) or len(d) < 2:
@@ -356,6 +362,12 @@ def read_midi(path):
                 if track_end > st:
                     notes.append((st, track_end, note))
 
+    return division, sorted(tempos, key=lambda item: item[0]), sorted(notes)
+
+
+def read_midi(path):
+    """返回 [(开始秒, 时长秒, 音高), ...]。最短键按时长只用于键盘播放。"""
+    division, tempos, notes = read_midi_ticks(path)
     to_sec = _tempo_fn(division, tempos)
     out = []
     for st, en, note in notes:
@@ -376,14 +388,15 @@ _ACC = {"#": 1, "b": -1, "": 0}
 
 
 def token_to_midi(tok, base):
-    m = _NAME_RE.match(tok)
-    if m:
-        pc = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1).upper()]
-        return 12 * (int(m.group(3)) + 1) + pc + _ACC[m.group(2)]
+    # 简谱降号 b 与音名 B 区分大小写。先匹配完整级数，保留 Bb3 等音名。
     m = _DEG_RE.match(tok)
     if m:
         octv = m.group(3).count("'") - m.group(3).count(",")
         return base + 12 * octv + NATURAL_SEMI[int(m.group(2))] + _ACC[m.group(1)]
+    m = _NAME_RE.match(tok)
+    if m:
+        pc = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1).upper()]
+        return 12 * (int(m.group(3)) + 1) + pc + _ACC[m.group(2)]
     raise ValueError(f"无法识别音符「{tok}」（支持 C4 / F#5 / Bb3 / 1 / #4' / 5, 等）")
 
 
@@ -417,11 +430,14 @@ def read_score(path, base):
         toks = ln.split()
         if not toks:
             continue
-        if toks[0].lower() in ("tempo", "bpm") and len(toks) > 1:
-            bpm = float(toks[1])
+        if toks[0].lower() in ("tempo", "bpm"):
+            if len(toks) != 2:
+                raise ValueError("速度格式应为 tempo 120 或 bpm 120。")
+            bpm = checked_number(float(toks[1]), "速度 BPM")
         elif toks[0].lower() == "base" and len(toks) > 1:
             base = int(toks[1])
 
+    sec_per_beat = checked_number(60.0 / bpm, "每拍时长")
     beat = 0.0
     notes = []
     for ln in lines:
@@ -436,15 +452,13 @@ def read_score(path, base):
             name, dur = tok, 1.0
             if ":" in tok:
                 name, val = tok.split(":", 1)
-                dur = float(val)
-            if name.lower() in ("-", "r", "rest"):
-                beat += dur
-                continue
-            notes.append((beat, dur, token_to_midi(name, base)))
+                dur = checked_number(float(val), f"「{tok}」的拍数", allow_zero=True)
+            if name.lower() not in ("-", "r", "rest"):
+                notes.append((beat * sec_per_beat, dur * sec_per_beat, token_to_midi(name, base)))
             beat += dur
+            checked_number(beat * sec_per_beat, "曲谱总时长", allow_zero=True)
 
-    sec_per_beat = 60.0 / bpm
-    return [(b * sec_per_beat, d * sec_per_beat, m) for b, d, m in notes], base
+    return notes, base
 
 
 # ============================================================
@@ -453,31 +467,41 @@ def read_score(path, base):
 
 def build_actions(timeline, base, hold, sustain):
     """[(开始, 时长, 音高)] -> [(时间, 顺序, 按下/抬起, 键, 修饰键)]"""
-    acts = []
+    return keyboard_actions(timeline, lambda m: key_for(fit_range(m, base), base), hold, sustain)
+
+
+def keyboard_actions(timeline, mapping, hold, sustain):
+    """按物理键整理区间。同刻同音取最长时值，冲突优先较高的音，连击先松后按。"""
+    checked_number(hold, "按键时长")
+    intervals = {}
     for t, dur, midi in timeline:
-        f = fit_range(midi, base)
-        letter, mod = key_for(f, base)
-        down = max(0.0, t)
+        down = checked_number(t, "起音时间", allow_zero=True)
+        checked_number(dur, "音符时长", allow_zero=True)
+        letter, mod = mapping(midi)
         length = min(max(dur, 0.05), 4.0) if sustain else hold
-        up = down + max(length, 0.05)
-        acts.append([down, 1, "down", letter, mod])
-        acts.append([up, 0, "up", letter, mod])
+        up = checked_number(down + max(length, 0.05), "松键时间")
+        if up <= down:
+            raise ValueError("起音时间过大，无法计算松键时间。")
+        notes = intervals.setdefault(letter, {})
+        chord = notes.setdefault(down, {})
+        pitch, end = chord.get(mod, (midi, up))
+        chord[mod] = max(pitch, midi), max(end, up)
 
-    acts.sort(key=lambda a: (a[0], a[1]))
-
-    # 同一个键上一次还没抬起就又要按下：把上一次的抬起提前，否则游戏收不到新的一次按下
-    held = {}
-    for a in acts:
-        t, _order, kind, letter, mod = a
-        key = (letter, mod)
-        if kind == "down":
-            prev = held.get(key)
-            if prev is not None and prev[0] > t - 0.001:
-                prev[0] = max(0.0, t - 0.001)
-        else:
-            held[key] = a
-    acts.sort(key=lambda a: (a[0], a[1]))
-    return [tuple(a) for a in acts]
+    acts = []
+    for letter, notes in intervals.items():
+        starts = sorted(notes)
+        for i, down in enumerate(starts):
+            chord = notes[down]
+            mod = max(chord, key=lambda m: chord[m][0])
+            up = chord[mod][1]
+            if i + 1 < len(starts) and up >= starts[i + 1]:
+                following = starts[i + 1]
+                # 间隔不足 1 ms 时仍保留正时长；同一时间点按抬键优先排序。
+                earlier = following - min(0.001, (following - down) / 2)
+                up = earlier if earlier > down else following
+            acts.append((down, 1, "down", letter, mod))
+            acts.append((up, 0, "up", letter, mod))
+    return sorted(acts, key=lambda a: (a[0], a[1]))
 
 
 # ============================================================
@@ -572,6 +596,8 @@ class Sender:
         self.held.discard(ch)
 
     def mod_on(self, mod):
+        if mod:
+            self.mod_off("ctrl" if mod == "shift" else "shift")
         if mod and not self.mods[mod]:
             self._emit(mod, False)
             self.mods[mod] = True
@@ -628,8 +654,17 @@ def window_pid(hwnd):
     return pid.value
 
 
-def process_exe(pid):
+def _process_api():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.CloseHandle.argtypes = (wt.HANDLE,)
+    k32.CloseHandle.restype = wt.BOOL
+    return k32
+
+
+def process_exe(pid):
+    k32 = _process_api()
     h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return "?"
@@ -645,30 +680,41 @@ def process_exe(pid):
 
 
 def is_elevated(pid):
-    """目标进程是否以管理员身份运行（None = 查不到，可能被反作弊保护）"""
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    adv = ctypes.WinDLL("advapi32", use_last_error=True)
-
-    class TOKEN_ELEVATION(ctypes.Structure):
-        _fields_ = (("TokenIsElevated", wt.DWORD),)
-
-    h = k32.OpenProcess(0x1000, False, pid)
-    if not h:
+    """只查询进程令牌的 TokenElevation。进程退出、受保护或查询失败时返回 None。"""
+    if not pid or sys.platform != "win32":
         return None
     try:
-        tok = wt.HANDLE()
-        if not adv.OpenProcessToken(h, 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+        k32 = _process_api()
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        adv.OpenProcessToken.argtypes = (wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE))
+        adv.OpenProcessToken.restype = wt.BOOL
+        adv.GetTokenInformation.argtypes = (
+            wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, ctypes.POINTER(wt.DWORD))
+        adv.GetTokenInformation.restype = wt.BOOL
+        process = k32.OpenProcess(0x1000, False, pid)
+        if not process:
             return None
         try:
-            te = TOKEN_ELEVATION()
-            size = wt.DWORD(ctypes.sizeof(te))
-            if adv.GetTokenInformation(tok, 20, ctypes.byref(te), size, ctypes.byref(size)):
-                return bool(te.TokenIsElevated)
-            return None
+            token = wt.HANDLE()
+            if not adv.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return None
+            try:
+                # TOKEN_ELEVATION 只含一个 DWORD TokenIsElevated。
+                value, size = wt.DWORD(), wt.DWORD()
+                if adv.GetTokenInformation(token, 20, ctypes.byref(value), ctypes.sizeof(value),
+                                           ctypes.byref(size)):
+                    return bool(value.value)
+                return None
+            finally:
+                k32.CloseHandle(token)
         finally:
-            k32.CloseHandle(tok)
-    finally:
-        k32.CloseHandle(h)
+            k32.CloseHandle(process)
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        return None
+
+
+def privilege_label(value):
+    return "无法确认" if value is None else ("管理员" if value else "普通用户")
 
 
 def _visible_windows():
@@ -705,16 +751,22 @@ def list_visible_windows() -> list[str]:
     return list(dict.fromkeys(title for _, title in _visible_windows()))
 
 
-def find_window(substr):
-    """按标题子串找可见窗口，返回 hwnd（找不到返回 0）。"""
-    keyword = substr.lower()
-    return next((hwnd for hwnd, title in _visible_windows() if keyword in title.lower()), 0)
+def find_window(substr, *, exclude_pid=None):
+    """按标题查找可见窗口。估算圆盘时跳过工具自身，继续查找游戏。"""
+    keyword = substr.casefold()
+    for hwnd, title in _visible_windows():
+        if keyword not in title.casefold():
+            continue
+        if exclude_pid is None or window_pid(hwnd) not in (0, exclude_pid):
+            return hwnd
+    return 0
 
 
 def probe(seconds):
     """诊断：实时打印前台窗口的标题 / 进程 / 是否管理员，用来确认游戏窗口信息"""
+    checked_number(seconds, "诊断时长", allow_zero=True)
     me = os.getpid()
-    print(f"本程序 PID {me}，管理员权限 = {is_elevated(me)}")
+    print(f"本程序 PID {me}，权限 = {privilege_label(is_elevated(me))}")
     print(f"接下来 {seconds:.0f} 秒内请切到游戏窗口（打开钢琴界面），下面实时显示前台窗口：\n")
     end = time.time() + seconds
     last = None
@@ -725,7 +777,7 @@ def probe(seconds):
             pid = window_pid(hwnd)
             exe = os.path.basename(process_exe(pid)) if pid else "?"
             elev = is_elevated(pid)
-            line = f"标题={title!r}  进程={exe}  pid={pid}  管理员={elev}"
+            line = f"标题={title!r}  进程={exe}  pid={pid}  权限={privilege_label(elev)}"
             if line != last:
                 print(f"{time.strftime('%H:%M:%S')}  {line}")
                 last = line
@@ -733,7 +785,8 @@ def probe(seconds):
     except KeyboardInterrupt:
         pass
     print("\n诊断结束。可用 --window 或界面中的窗口标题限定前台窗口。")
-    print("权限级别不同可能导致输入失败。建议在普通权限下运行。")
+    print("默认以普通权限运行。若游戏权限更高，Windows UIPI 可能阻止输入。"
+          "确认需要后可在界面选择「以管理员身份重启（UAC）」，重启后需手动开始。")
 
 
 def start_panic(stop):
@@ -752,13 +805,15 @@ def start_panic(stop):
     threading.Thread(target=loop, daemon=True).start()
 
 
-def _sleep_until(target):
-    while True:
+def _sleep_until(target, stop_evt):
+    if not math.isfinite(target):
+        raise ValueError("等待时间必须是有限数值。")
+    while not stop_evt.is_set():
         remain = target - time.perf_counter()
         if remain <= 0:
             return
-        if remain > 0.002:
-            time.sleep(remain - 0.001)
+        if remain > 0.002 and stop_evt.wait(min(remain - 0.001, 0.1)):
+            return
 
 
 # ============================================================
@@ -775,8 +830,17 @@ def _notify_progress(callback, elapsed, total):
 
 def scheduled_events(events, speed, stop_evt, guard=None, humanize=0.0, on_progress=None):
     """按绝对时间依次交付键盘或圆盘事件。每一轮以最后一个动作的时间为总时长。"""
+    checked_number(speed, "速度倍率")
+    checked_number(humanize, "随机抖动", allow_zero=True)
+    if iter(events) is events:
+        events = list(events)
+    # 先核验整轮，避免遇到损坏的后续动作时已发送了部分输入。
+    total = 0.0
+    for event in events:
+        if stop_evt.is_set():
+            return
+        total = checked_number(event[0] / speed, "动作时间", allow_zero=True)
     if on_progress is not None:
-        total = events[-1][0] / speed if events else 0.0
         _notify_progress(on_progress, 0.0, total)
     t0 = time.perf_counter()
     next_tick = t0 + 0.1
@@ -785,18 +849,24 @@ def scheduled_events(events, speed, stop_evt, guard=None, humanize=0.0, on_progr
             return
         jitter = random.uniform(-humanize, humanize) if humanize else 0.0
         target = t0 + event[0] / speed + jitter
+        if not math.isfinite(target):
+            raise ValueError("动作时间溢出，请检查速度和随机抖动。")
         # CLI 和 GUI 在长休止中都响应停止，按绝对时间计时以免累积误差。
         while next_tick < target:
-            _sleep_until(next_tick)
+            _sleep_until(next_tick, stop_evt)
             if stop_evt.is_set():
                 return
+            if guard is not None:
+                guard()
+                if stop_evt.is_set():
+                    return
             now = time.perf_counter()
             if on_progress is not None:
                 _notify_progress(on_progress, now - t0, total)
                 if stop_evt.is_set():
                     return
             next_tick = max(next_tick, now) + 0.1
-        _sleep_until(target)
+        _sleep_until(target, stop_evt)
         if stop_evt.is_set():
             return
         if guard is not None:
@@ -809,23 +879,35 @@ def scheduled_events(events, speed, stop_evt, guard=None, humanize=0.0, on_progr
 
 
 def play(actions, speed, humanize, stop_evt, sender, guard=None, loop=False, on_progress=None):
+    active = {}
+    current = None
+
+    def select_modifier(required):
+        nonlocal current
+        if current != required:
+            if current:
+                sender.mod_off(current)
+            if required and not stop_evt.is_set():
+                sender.mod_on(required)
+            current = required
+
     while True:
         t0 = time.perf_counter()
         for _t, _order, kind, letter, mod in scheduled_events(
                 actions, speed, stop_evt, guard, humanize, on_progress):
             if kind == "down":
-                if mod is None:
-                    # 上一个升降号音还把 Shift/Ctrl 扣着的话先松开，
-                    # 否则这个自然音会被游戏当成半音（Shift+T 就变成 #5）
-                    for m in ("shift", "ctrl"):
-                        sender.mod_off(m)
-                sender.mod_on(mod)
+                # 升、降、自然三种状态互斥。切换时先释放旧修饰键。
+                select_modifier(mod)
                 if stop_evt.is_set():
                     return
                 sender.key_down(letter)
+                active[letter] = mod
             else:
                 sender.key_up(letter)
-                sender.mod_off(mod)
+                active.pop(letter, None)
+                # 同一修饰键可能还有其他长音在用。临时切换结束后恢复最近的长音。
+                if current not in active.values():
+                    select_modifier(next(reversed(active.values()), None))
         if not loop or not actions or stop_evt.is_set():
             return
         print(f"循环：上次用时 {time.perf_counter() - t0:.1f}s，重来…（F12 停止）")
@@ -889,13 +971,16 @@ def _make_sender(args, hwnd=None, sender_class=None):
     return sender_class(scancode=not args.no_scancode)
 
 
-def _focus_guard(args):
+def _focus_guard(args, hwnd=None):
     if not args.window or args.ignore_focus:
         return None
+    target = foreground_hwnd() if hwnd is None else hwnd
 
     def guard():
-        title = foreground_title()
-        if args.window.lower() not in title.lower():
+        if not target or foreground_hwnd() != target:
+            raise RuntimeError("前台窗口已切换，演奏已停止。")
+        title = _win_title(target)
+        if args.window.casefold() not in title.casefold():
             raise RuntimeError(f"前台窗口变成了「{title}」，已停止演奏。")
 
     return guard
@@ -909,14 +994,15 @@ def play_keyboard_cli(args, actions, *, speed=1.0, humanize=0.0, loop=False, sen
     try:
         if not cli_common.countdown(args.countdown, stop):
             return 0
-        guard = _focus_guard(args)
+        target = foreground_hwnd() if args.window and not args.ignore_focus else None
+        guard = _focus_guard(args, target)
         if guard:
             guard()
-        sender = _make_sender(args, sender_class=sender_class)
+        sender = _make_sender(args, hwnd=target, sender_class=sender_class)
         play(actions, speed, humanize, stop, sender, guard=guard, loop=loop)
     except KeyboardInterrupt:
         print("\n已中断")
-    except RuntimeError as e:
+    except (OSError, RuntimeError, ValueError) as e:
         print(e)
         return 1
     finally:

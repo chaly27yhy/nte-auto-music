@@ -30,6 +30,7 @@ import guitar_auto as ga  # noqa: E402
 import guitar_keys as gk  # noqa: E402
 import piano_auto as pa  # noqa: E402
 import gui_common as ui  # noqa: E402
+from wheel_calibration import CalibrationPanel  # noqa: E402
 
 SONGS = pa.resource_dir("guitar", "songs")
 HERE = os.path.dirname(SONGS)
@@ -55,7 +56,7 @@ def _text_mode(path):
             header = src.read(4096)
     except (OSError, UnicodeError):
         return None
-    wheel_header = False
+    wheel_header = ambiguous = False
     for line in header.splitlines():
         line = line.split(";", 1)[0].strip()
         if not line or line == "#" or line.startswith(("# ", "#\t")):
@@ -67,26 +68,31 @@ def _text_mode(path):
         if key == "mode" and len(words) > 1:
             return "fret" if words[1].lower() in ("品格", "fret", "scale") else "chord"
         if key in ("pattern", "page"):
+            # mode 可能在 page 之后，扫描到第一个明确的名称再决定。
             wheel_header = True
             continue
         if key in ("tempo", "bpm"):
             continue
-        name = words[0].split(":", 1)[0]
-        if name in FRET_NAMES:
-            return "fret"
-        if name in ga.CHORD_PAGE_OF:
-            # C5 等既是钢琴音名也是圆盘和弦，无圆盘谱头时两种玩法都可选。
-            if not wheel_header and name in ("C5", "D5", "G5", "A5"):
-                return "ambiguous"
-            return "chord"
-        if key == "base" or name.lower() in ("-", "r", "rest"):
+        if key == "base":
             return "keys"
-        try:
-            pa.token_to_midi(name, gk.BASE)
-            return "keys"
-        except ValueError:
-            return None
-    return None
+        for word in words:
+            name = word.split(":", 1)[0]
+            if name in FRET_NAMES:
+                return "fret"
+            if name in ga.CHORD_PAGE_OF:
+                if wheel_header or not pa._NAME_RE.fullmatch(name):
+                    return "chord"
+                # C5、G7、C9 等既是音名也可能是和弦，继续寻找能确定模式的后续音符。
+                ambiguous = True
+                continue
+            if name.lower() in ("-", "r", "rest"):
+                return "keys"
+            try:
+                pa.token_to_midi(name, gk.BASE)
+                return "keys"
+            except ValueError:
+                return None
+    return "ambiguous" if ambiguous else None
 
 
 def matches_mode(path, mode):
@@ -113,9 +119,14 @@ def songs_for(mode):
 
 
 def calibration_summary(data, page, mode):
-    slots = ga.page_slots(data, page) or ()
+    shared = data.get("wheel_page")
+    slots = ga.page_slots(data, shared or page) or ()
     count = sum(bool(xy) for xy in slots)
     total = len(ga.coords_for(data, page, mode, warn=None))
+    if shared:
+        kind = "随游戏窗口移动" if data["pages"][shared].get("relative") else "绝对坐标"
+        return (f"当前第 {page} 页使用共用圆盘，已校准 {count}/6 个扇区（{kind}）。"
+                f"和弦与品格所有页通用，{ga.MODE_NAMES[mode]}模式可用名称共 {total} 个。")
     summary = f"当前第 {page} 页已校准 {count}/6 个扇区，跨页可用名称共 {total} 个"
     if not total:
         return summary + "（还没校准，仍可试听）"
@@ -185,9 +196,12 @@ class App:
         # 玩法
         row = ttk.LabelFrame(outer, text="玩法")
         row.pack(fill="x", pady=(0, 8))
+        self.mode_buttons = []
         for value, label in MODES:
-            ttk.Radiobutton(row, text=label, value=value, variable=self.mode,
-                            command=self.on_mode_change).pack(side="left", padx=(10, 18), pady=6)
+            button = ttk.Radiobutton(row, text=label, value=value, variable=self.mode,
+                                     command=self.on_mode_change)
+            button.pack(side="left", padx=(10, 18), pady=6)
+            self.mode_buttons.append(button)
         ttk.Label(row, text="（游戏里先切到对应界面）", foreground="#666").pack(side="left")
 
         # 曲谱
@@ -206,6 +220,7 @@ class App:
         self.param_box.pack(fill="x", pady=6)
         self.key_frame = self._build_key_params(self.param_box)
         self.wheel_frame = self._build_wheel_params(self.param_box)
+        self.calibration = CalibrationPanel(self.param_box, self)
 
         row = ttk.Frame(outer)
         row.pack(fill="x", pady=4)
@@ -223,6 +238,9 @@ class App:
         ttk.Checkbutton(row, text="不检查前台", variable=self.ignore_focus).pack(side="left")
         ttk.Checkbutton(row, text="循环", variable=self.loop).pack(side="left", padx=10)
 
+        self.privileges = ui.PrivilegeBar(outer, "guitar", self.log, self.on_close)
+        self.privileges.row.pack(fill="x", pady=3)
+
         # 按钮
         row = ttk.Frame(outer)
         row.pack(fill="x", pady=(8, 4))
@@ -232,10 +250,9 @@ class App:
         self.start_btn.pack(side="left")
         self.stop_btn = ttk.Button(row, text="■ 停止 (F12)", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(row, text="校准本页", command=self.calibrate).pack(side="left")
-        ttk.Button(row, text="键位/圆盘表", command=self.show_mapping).pack(side="left", padx=6)
-        ttk.Button(row, text="环境检查", command=self.diagnose).pack(side="left")
-        ttk.Button(row, text="打开曲谱夹", command=self.open_folder).pack(side="left", padx=6)
+        ttk.Button(row, text="键位/圆盘表", command=self.show_mapping).pack(side="left")
+        ttk.Button(row, text="环境检查", command=self.diagnose).pack(side="left", padx=6)
+        ttk.Button(row, text="打开曲谱夹", command=self.open_folder).pack(side="left")
 
         # 日志
         box = ttk.Frame(outer)
@@ -253,7 +270,8 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._poll_id = self.root.after(80, self._poll)
         self.on_mode_change()
-        ui.fit_controls(root, self.logbox, 720, 600)
+        root.update_idletasks()
+        ui.fit_controls(root, self.logbox, max(720, self.calibration.winfo_reqwidth() + 24), 600)
 
     # ---------- UI ----------
     def _build_key_params(self, parent):
@@ -307,6 +325,8 @@ class App:
                         ui.set_progress(self.progress, self.time_label, text[1], text[2])
                     elif text[0] == "status" and not self.stop_evt.is_set():
                         self.status.set(text[1])
+                    elif text[0] == "uac" and not self.closing:
+                        self.privileges.prompt()
                     continue
                 self.logbox.configure(state="normal")
                 self.logbox.insert("end", text + "\n")
@@ -351,9 +371,11 @@ class App:
         if mode == "keys":
             self.key_frame.pack(fill="x", pady=2)
             self.wheel_frame.pack_forget()
+            self.calibration.pack_forget()
         else:
             self.key_frame.pack_forget()
             self.wheel_frame.pack(fill="x", pady=2)
+            self.calibration.pack(fill="x", pady=2)
             self.page_spin.configure(to=self.page_count[mode])
             if not self.page_spin.get().isdigit() or not 1 <= self.page.get() <= self.page_count[mode]:
                 self.page.set(1)
@@ -415,17 +437,23 @@ class App:
             self.log("已从 MIDI 自动配和弦：" + "  ".join(prog[:24])
                      + ("  …" if len(prog) > 24 else ""))
             return sheet
-        return ga.read_sheet(path)
+        return ga.read_sheet(path, default_mode=mode)
 
     def _guard(self, cfg):
         window = None if cfg["ignore_focus"] else cfg["window"]
-
-        def guard():
-            ui.check_playback_window(window)
-        return guard
+        if window is not None and not window.strip():
+            raise ValueError("前台检查已开启，请先扫描窗口或填写游戏标题。")
+        target = cfg["target"] = ui.check_playback_window(window)
+        ui.check_privilege(target, self.privileges.elevated, self.log)
+        if cfg["ignore_focus"]:
+            return lambda: ui.check_playback_window(None)  # 仍不向工具自身发送输入
+        return ui.foreground_guard(window, target)
 
     def start(self):
-        if self.playing:
+        if self.playing or self.calibration.active:
+            return
+        if not self.ignore_focus.get() and not self.window_title.get().strip():
+            messagebox.showwarning("请选择目标窗口", "前台检查已开启，请先扫描窗口或填写游戏标题。")
             return
         path = self.path.get().strip()
         if not path:
@@ -437,20 +465,20 @@ class App:
         mode = self.mode.get()
         sheet = None
         if mode in ("chord", "fret"):
+            if self.calibration.draft:
+                messagebox.showwarning("待保存的校准", "演奏前请先保存校准或放弃草稿。")
+                return
             try:
                 sheet = self._load_wheel_sheet(path, mode)
             except Exception as e:
                 messagebox.showerror("谱子读不了", str(e))
                 return
             if sheet.mode != mode:
-                if not messagebox.askyesno(
-                        "模式不一致",
-                        f"谱子里写的是「{ga.MODE_NAMES.get(sheet.mode, sheet.mode)}模式」，"
-                        f"当前选的是「{MODE_LABEL[mode]}」。\n按当前选择继续吗？"):
-                    return
+                messagebox.showwarning("模式不一致", f"请先切换到「{MODE_LABEL[sheet.mode]}」。")
+                return
         try:
             cfg = self._config(path, mode, sheet)
-        except (tk.TclError, ValueError) as exc:
+        except (tk.TclError, ValueError, OverflowError) as exc:
             messagebox.showerror("参数无效", f"请检查速度、倒计时及当前玩法的参数。\n{exc}")
             return
         if sheet is not None and not self._check_calibration(cfg):
@@ -459,8 +487,7 @@ class App:
         ui.set_progress(self.progress, self.time_label, 0, 0)
         self.stop_evt = threading.Event()
         self.playing = True
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self.set_busy(True)
         self.status.set("准备演奏…… F12 可急停")
         self.thread = threading.Thread(target=self._run, args=(cfg,), daemon=True)
         self.thread.start()
@@ -470,11 +497,11 @@ class App:
         try:
             data = ga.load_chords()
         except (OSError, ValueError) as exc:
-            messagebox.showerror("无法读取校准文件", f"{exc}\n请先备份文件，再重新校准。")
+            messagebox.showerror("无法读取校准文件", f"{exc}\n请直接重新校准，保存时将保留损坏的原文件或备份。")
             return False
         coords = ga.coords_for(data, cfg["page"], cfg["mode"], warn=self.log)
         if not coords:
-            messagebox.showwarning("尚未校准", "请先点击「校准本页」记录六个扇区。只试听无需校准。")
+            messagebox.showwarning("尚未校准", "请先按窗口自动估算或做 2 点快速校准，验证后保存。只试听无需校准。")
             return False
         blocks = cfg["sheet"].blocks
         missing = sorted({name for name, _, _ in blocks} - set(coords))
@@ -489,6 +516,7 @@ class App:
                                        icon="warning", default="no"):
                 return False
         cfg["coords"] = coords
+        cfg["calibration"] = data
         return True
 
     def _config(self, path, mode, sheet):
@@ -503,6 +531,8 @@ class App:
             "loop": self.loop.get(),
             "sheet": sheet,
         }
+        if not cfg["ignore_focus"] and not cfg["window"]:
+            raise ValueError("前台检查已开启，请先扫描窗口或填写游戏标题。")
         if not math.isfinite(cfg["speed"]) or cfg["speed"] <= 0 or cfg["countdown"] < 0:
             raise ValueError("速度必须大于 0，倒计时应为非负整数。")
         if mode == "keys":
@@ -520,6 +550,7 @@ class App:
         return cfg
 
     def _run(self, cfg):
+        needs_uac = False
         try:
             pa.start_panic(self.stop_evt)
             if cfg["mode"] == "keys":
@@ -527,6 +558,7 @@ class App:
             else:
                 self._play_wheel(cfg)
         except (OSError, ValueError, RuntimeError) as exc:
+            needs_uac = isinstance(exc, ui.ElevationRequired)
             self.stop_evt.set()
             self.log(f"演奏中断：{exc}")
         except Exception:
@@ -534,11 +566,12 @@ class App:
             self.log(traceback.format_exc())
         finally:
             self.q.put(None)  # 让主线程收尾（不跨线程碰 Tk）
+            if needs_uac:
+                self.q.put(("uac",))
 
     def _finish(self):
         self.playing = False
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
+        self.set_busy(False)
         if not self.stop_evt.is_set():
             self.status.set("演奏结束。")
         else:
@@ -550,7 +583,10 @@ class App:
             self.root.destroy()
 
     def _countdown(self, cfg, events):
-        self._on_progress(0.0, events[-1][0] / cfg["speed"] if events else 0.0)
+        if not events:
+            raise ValueError("当前曲谱没有可执行的动作。")
+        total = pa.checked_number(events[-1][0] / cfg["speed"], "演奏时长", allow_zero=True)
+        self._on_progress(0.0, total)
         for i in range(cfg["countdown"], 0, -1):
             self.q.put(("status", f"{i} 秒后开始，请切到游戏窗口……"))
             if self.stop_evt.wait(1):
@@ -578,7 +614,7 @@ class App:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             gk.show(timeline)
-        self.log(buf.getvalue().rstrip())
+        self.log(buf.getvalue().strip())
         actions = gk.build_actions(timeline, cfg["hold"], cfg["sustain"])
         if not self._countdown(cfg, actions):
             return
@@ -599,7 +635,7 @@ class App:
         if cfg["page"]:
             sheet.page = cfg["page"]
         events = ga.build_events(sheet, cfg["hover"], cfg["switch_lead"],
-                                 start_page=sheet.page)
+                                 start_page=sheet.page, speed=cfg["speed"])
         beats = sum(b for _n, b, _p in sheet.blocks)
         switches = sum(1 for _t, k, _v in events if k == "switch")
         extra = f"，含 {switches} 次翻页" if switches else ""
@@ -609,12 +645,13 @@ class App:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             ga.show_events(events)
-        self.log(buf.getvalue().rstrip())
+        self.log(buf.getvalue().strip())
         if not self._countdown(cfg, events):
             return
         guard = self._guard(cfg)
         guard()
-        sender = ga.GuitarSender(cfg["coords"], page=sheet.page)
+        sender = ga.GuitarSender(cfg["coords"], page=sheet.page, hover=cfg["hover"], mode=sheet.mode)
+        sender.bind_window(cfg["calibration"], cfg["page"], cfg["target"], self.log)
         self.sender = sender
         while not self.stop_evt.is_set():
             sender.play_events(events, cfg["speed"], self.stop_evt,
@@ -623,10 +660,20 @@ class App:
                 break
             # 上一轮可能停在其他页，下一轮从实际页码计算开头的翻页动作。
             events = ga.build_events(sheet, cfg["hover"], cfg["switch_lead"],
-                                     start_page=sender.page)
+                                     start_page=sender.page, speed=cfg["speed"])
             self.log("循环中…（F12 停止）")
 
+    def set_busy(self, busy):
+        self.privileges.set_busy(busy)
+        for widget in [self.start_btn, self.page_spin, *self.mode_buttons]:
+            widget.configure(state="disabled" if busy else "normal")
+        self.stop_btn.configure(state="normal" if busy else "disabled")
+        self.calibration.refresh()
+
     def stop(self):
+        if self.calibration.active:
+            self.calibration.cancel()
+            return
         self.stop_evt.set()
         self.status.set("正在停止……")
 
@@ -660,7 +707,7 @@ class App:
                     sheet.mode = self.mode.get()
                     page = str(self.page.get())
                     events = ga.build_events(sheet, self.hover.get(), self.switch_lead.get(),
-                                             start_page=page)
+                                             start_page=page, speed=speed)
                     ga.show_events(events)
                     try:
                         print(calibration_summary(ga.load_chords(), page, sheet.mode))
@@ -673,33 +720,9 @@ class App:
         if not self.playing:
             ui.set_progress(self.progress, self.time_label, 0, events[-1][0] / speed if events else 0)
             self.status.set(f"已试听 {os.path.basename(path)}，共 {len(events)} 个动作。未操作键鼠。")
-        self.log(buf.getvalue().rstrip())
+        self.log(buf.getvalue().strip())
 
-    def calibrate(self):
-        mode = self.mode.get()
-        if mode == "keys":
-            messagebox.showinfo("不用校准", "钢琴键模式不需要校准，直接用键位表。")
-            return
-        page = str(self.page.get())
-        if not messagebox.askokcancel(
-                "开始校准",
-                f"校准 {MODE_LABEL[mode]} 第 {page} 页。\n\n"
-                "接下来的提示会按「上方 → 右上 → 右下 → 下方 → 左下 → 左上」逐个来，\n"
-                "每个 3 秒倒计时，听到「叮」时把鼠标停在对应扇区上。\n\n"
-                "先让游戏窗口显示圆盘并保持在前台。继续？"):
-            return
-
-        def run():
-            buf = io.StringIO()
-            try:
-                with contextlib.redirect_stdout(buf):
-                    ga.calibrate(page, None, mode)
-            except Exception:
-                self.log(traceback.format_exc())
-            finally:
-                self.log(buf.getvalue().rstrip())
-        threading.Thread(target=run, daemon=True).start()
-
+    # ---------- 诊断 ----------
     def show_mapping(self):
         buf = io.StringIO()
         try:
@@ -715,19 +738,20 @@ class App:
 
     def diagnose(self):
         lines = []
-        lines.append(f"本进程 PID={os.getpid()}，管理员={pa.is_elevated(os.getpid())}")
+        lines.append(f"本进程 PID={os.getpid()}，权限={pa.privilege_label(self.privileges.elevated)}")
         lines.append(f"前台窗口：「{pa.foreground_title()}」")
-        hwnd = pa.find_window(self.window_title.get()) if self.window_title.get() else 0
+        keyword = self.window_title.get().strip()
+        hwnd = pa.find_window(keyword, exclude_pid=os.getpid()) if keyword else 0
         if hwnd:
             lines.append(f"游戏窗口 hwnd={hwnd}，pid={pa.window_pid(hwnd)}，"
-                         f"管理员={pa.is_elevated(pa.window_pid(hwnd))}")
+                         f"权限={pa.privilege_label(ui.window_elevation(hwnd))}")
         else:
             lines.append("没找到标题包含「%s」的窗口" % self.window_title.get())
         lines.append(f"校准文件：{ga.CHORDS_FILE}")
         try:
             data = ga.load_chords()
         except (OSError, ValueError) as exc:
-            lines.append(f"读取失败：{exc}。请把校准文件改名备份后重新校准。")
+            lines.append(f"读取失败：{exc} 请直接重新校准，保存时会保留损坏的原文件或备份。")
             self.log("\n".join(lines))
             return
         pages = ga.calibrated_pages(data)
@@ -743,6 +767,7 @@ class App:
 
     def on_close(self):
         self.closing = True
+        self.calibration.cancel()
         self.stop_evt.set()
         if not self.playing:
             self.root.after_cancel(self._poll_id)

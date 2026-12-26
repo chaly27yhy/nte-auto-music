@@ -117,6 +117,18 @@ def exercise(root, tmp):
     app.show_mapping()
     root.update()
     assert "低音" in log_text() and "Ctrl+E" in log_text(), log_text()
+    with mock.patch.object(pa, "print_mapping") as mapping:
+        with mock.patch.object(pa, "read_score", return_value=([(0, 1, 62)], 62)):
+            app.show_mapping()
+            mapping.assert_called_once_with(62)
+        app.path.set("tests/basic.mid")
+        with mock.patch.object(pa, "read_midi", return_value=[(0, 1, 99)]):
+            app.show_mapping()
+            mapping.assert_called_with(72)
+            app.auto_base.set(False)
+            app.show_mapping()
+            mapping.assert_called_with(48)
+            app.auto_base.set(True)
     app.path.set("tests/basic.mid")
     app.preview()
     root.update()
@@ -131,6 +143,7 @@ def exercise(root, tmp):
     app.window_title.set("异环")
     sender = mock.Mock()
     with mock.patch.object(pa, "start_panic"), mock.patch.object(pa, "foreground_hwnd", return_value=1), \
+            mock.patch.object(gui.ui, "window_elevation", return_value=False), \
             mock.patch.object(pa, "window_pid", return_value=os.getpid() + 1) as pid, \
             mock.patch.object(pa, "_win_title", return_value="异环"), \
             mock.patch.object(pa, "_make_sender", return_value=sender) as make:

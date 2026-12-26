@@ -59,11 +59,7 @@ def key_label(key):
 
 def fit_range(midi):
     """超出 E3~D#6 的音按八度折叠回来。"""
-    while midi < BASE:
-        midi += 12
-    while midi > BASE + SPAN - 1:
-        midi -= 12
-    return midi
+    return pa.fit_range(midi, BASE)
 
 
 NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -91,30 +87,12 @@ class Sender(pa.Sender):
 
 def build_actions(timeline, hold=0.12, sustain=False):
     """[(开始, 时长, 音高)] -> [(时间, 顺序, 按下/抬起, 键, None)]"""
-    by_key = {}
-    for t, dur, midi in timeline:
-        letter = key_for(midi)
-        down = max(0.0, t)
-        length = min(max(dur, 0.05), 4.0) if sustain else hold
-        by_key.setdefault(letter, []).append([down, down + max(length, 0.05)])
-
-    acts = []
-    for letter, notes in by_key.items():
-        notes.sort()
-        # 同一个键还没抬起又要按下：把前一次松开提前，否则游戏收不到新的按下
-        for i in range(len(notes) - 1):
-            if notes[i + 1][0] < notes[i][1]:
-                notes[i][1] = max(notes[i][0], notes[i + 1][0] - 0.001)
-        for down, up in notes:
-            acts.append([down, 1, "down", letter, None])
-            acts.append([up, 0, "up", letter, None])
-
-    acts.sort(key=lambda a: (a[0], a[1]))
-    return [tuple(a) for a in acts]
+    return pa.keyboard_actions(timeline, lambda m: (key_for(m), None), hold, sustain)
 
 
 def print_mapping():
-    print(f"可用音域：{note_label(BASE)} ~ {note_label(BASE + SPAN - 1)}"
+    print(f"面板音域：{note_label(BASE)} ~ {note_label(BASE + SPAN - 1)}"
+          f"（MIDI {pa.midi_name(BASE)} ~ {pa.midi_name(BASE + SPAN - 1)}）"
           f"（{SPAN} 个半音，超出部分按八度折叠）\n")
     for row, name in enumerate(ROW_NAMES):
         cells = []
@@ -132,7 +110,8 @@ def show(timeline, limit=40):
     for t, d, m in timeline[:limit]:
         f = fit_range(m)
         tag = "" if f == m else "  (八度折叠)"
-        print(f"  {t:8.3f}s  {note_label(f):<4} 时长{d:5.2f}s → {key_label(key_for(f))}{tag}")
+        print(f"  {t:8.3f}s  MIDI {m} {pa.midi_name(m):<4}  面板 {note_label(f):<4}"
+              f"  时长{d:5.2f}s → {key_label(key_for(f))}{tag}")
     if len(timeline) > limit:
         print(f"  …… 后面还有 {len(timeline) - limit} 个音符")
 
@@ -182,7 +161,7 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="只打印时间轴，不按键")
     ap.add_argument("--mapping", action="store_true", help="打印键位表")
     ap.add_argument("--self-test", action="store_true", help="逻辑自测")
-    ap.add_argument("--key-test", metavar="KEY", help="只按一下指定键，用来确认游戏键位（如 Z）")
+    ap.add_argument("--key-test", metavar="KEY", help="只按一下指定键，用来确认游戏键位（如 L 或 Enter）")
     ap.add_argument("--loop", action="store_true", help="循环，F12 停止")
     ap.add_argument("--limit", type=float, default=0.0, help="只弹开头 N 秒")
     args = cli_common.parse_playback_args(ap, argv)
@@ -193,8 +172,10 @@ def main(argv=None):
     if args.self_test:
         self_test()
         return 0
-    if args.key_test:
-        key = "\r" if args.key_test.lower() in ("enter", "return", "\\r") else args.key_test
+    if args.key_test is not None:
+        key = "\r" if args.key_test.lower() in ("enter", "return", "\\r") else args.key_test.upper()
+        if len(key) != 1 or key not in "".join(ROWS):
+            ap.error("--key-test 需要有效的吉他面板按键（如 L 或 Enter），可用 --mapping 查看。")
         print(f"{args.countdown:.0f} 秒后按一下「{key_label(key)}」，请切到游戏的钢琴键模式（F12 停止）")
         actions = [(0, 1, "down", key, None), (max(args.hold, 0.08), 0, "up", key, None)]
         return pa.play_keyboard_cli(args, actions, sender_class=Sender)
@@ -203,12 +184,16 @@ def main(argv=None):
         return 2
 
     path = args.song
-    if path.lower().endswith((".mid", ".midi")):
-        timeline = pa.read_midi(path)
-        base = BASE
-    else:
-        timeline, base = pa.read_score(path, BASE)
-    timeline = [(t, d, m + args.transpose) for t, d, m in timeline]
+    try:
+        if path.lower().endswith((".mid", ".midi")):
+            timeline = pa.read_midi(path)
+        else:
+            timeline, _ = pa.read_score(path, BASE)
+    except (OSError, ValueError, IndexError) as exc:
+        print(f"读取谱子失败：{exc}")
+        return 1
+    timeline = [(t, d, m + args.transpose) for t, d, m in timeline
+                if not args.limit or t <= args.limit]
 
     max_notes = 1 if args.melody else args.max_notes
     if max_notes:
@@ -216,7 +201,7 @@ def main(argv=None):
         timeline = pa.thin_chords(timeline, max_notes)
         print(f"减薄和声：同一时刻最多留 {max_notes} 个音，{before} → {len(timeline)} 个音符")
     if not timeline:
-        print("谱子是空的")
+        print("这个时间段里没有音符。" if args.limit else "谱子是空的")
         return 1
 
     show(timeline)

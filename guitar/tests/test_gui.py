@@ -201,7 +201,7 @@ def check_calibration(app):
 
         data["pages"].clear()
         app.start_btn.invoke()
-        assert "校准本页" in messages.showwarning.call_args.args[1]
+        assert "2 点快速校准" in messages.showwarning.call_args.args[1]
         data["pages"]["1"] = {"pos": [[1, 2], None]}
         assert "已校准 1/6" in gui.calibration_summary(data, "1", "chord")
         app.start_btn.invoke()

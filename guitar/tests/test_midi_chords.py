@@ -82,13 +82,12 @@ def t_gui_helper():
 
 def t_bar_overlap():
     # 每小节 2 秒。覆盖开头休止、长音跨小节、中间空小节和边界起音。
-    notes = [(2.0, 2.5, 60), (3.5, 1.0, 64), (8.0, 2.0, 67)]
-    with mock.patch.object(ga.pa, "read_midi", return_value=notes), \
-            mock.patch.object(ga, "_midi_tempo", return_value=120), \
+    notes = [(4, 9, 60), (7, 9, 64), (16, 20, 67)]  # 每拍 1 tick，按原始起止 tick 分小节
+    with mock.patch.object(ga.pa, "read_midi_ticks", return_value=(1, [], notes)), \
             mock.patch.object(ga, "_best_chord", side_effect=["C", "Am", "G"]) as choose:
         _sheet, progression, _text = ga.midi_to_sheet(MIDI)
     assert choose.call_args_list == [
-        mock.call({0: 2.0, 4: 0.5}, 0), mock.call({0: 0.5, 4: 0.5}, 0), mock.call({7: 2.0}, 7)]
+        mock.call({0: 4.0, 4: 1.0}, 0), mock.call({0: 1.0, 4: 1.0}, 0), mock.call({7: 4.0}, 7)]
     assert progression == ["C", "C", "Am", "Am", "G"]
 
 
@@ -122,7 +121,7 @@ def t_export():
         with mock.patch.object(ga, "_best_chord", return_value="D/F#"):
             gui_mod.export_chord_sheet(source, dest)
         assert ga.read_sheet(dest).blocks == [("D/F#", 4.0, "4")] * 4
-        assert ga.parse_sheet("D/F#:4 # 升号与注释并存").blocks[0][0] == "D/F#"
+        assert ga.parse_sheet("page 4\nD/F#:4 # 升号与注释并存").blocks[0][0] == "D/F#"
 
 
 def t_cli_fret_rejects_midi():

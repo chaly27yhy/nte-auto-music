@@ -1,10 +1,124 @@
 # -*- coding: utf-8 -*-
-"""钢琴与吉他共用的曲谱列表和播放进度控件。"""
+"""钢琴与吉他共用的窗口保护、权限、曲谱列表和播放进度控件。"""
 
+import ctypes
+from ctypes import wintypes as wt
 import os
-from tkinter import ttk
+import subprocess
+import sys
+import tkinter as tk
+from tkinter import messagebox, ttk
 
-import piano_auto as pa
+if __package__:
+    from . import piano_auto as pa
+else:
+    import piano_auto as pa
+
+
+ERROR_CANCELLED = 1223
+RESTART_LABEL = "以管理员身份重启（UAC）"
+
+
+class _ShellExecuteInfo(ctypes.Structure):
+    _fields_ = (("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
+                ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
+                ("lpDirectory", wt.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wt.HINSTANCE),
+                ("lpIDList", wt.LPVOID), ("lpClass", wt.LPCWSTR), ("hkeyClass", wt.HKEY),
+                ("dwHotKey", wt.DWORD), ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE))
+
+
+def relaunch_as_admin(instrument, hwnd=None):
+    """仅带乐器选项重新启动。UAC 取消返回 False，其他失败保留当前窗口并报告原因。"""
+    if instrument not in ("piano", "guitar"):
+        raise ValueError("请选择钢琴或吉他。")
+    folder = os.path.abspath(pa.app_root())
+    args = ["--" + instrument]
+    if not getattr(sys, "frozen", False):
+        args.insert(0, os.path.join(folder, "launcher.py"))
+    info = _ShellExecuteInfo()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x100 | 0x400  # SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI（错误由本窗口处理）
+    info.hwnd = hwnd
+    info.lpVerb = "runas"
+    info.lpFile = sys.executable
+    info.lpParameters = subprocess.list2cmdline(args)
+    info.lpDirectory = folder
+    info.nShow = 1  # SW_SHOWNORMAL
+    execute = ctypes.WinDLL("shell32", use_last_error=True).ShellExecuteExW
+    execute.argtypes = (ctypes.POINTER(_ShellExecuteInfo),)
+    execute.restype = wt.BOOL
+    ctypes.set_last_error(0)
+    if execute(ctypes.byref(info)):
+        return True
+    error = ctypes.get_last_error()
+    if error == ERROR_CANCELLED:
+        return False
+    raise ctypes.WinError(error)
+
+
+def current_elevation():
+    return pa.is_elevated(os.getpid())
+
+
+def window_elevation(hwnd):
+    try:
+        return pa.is_elevated(pa.window_pid(hwnd)) if hwnd else None
+    except (OSError, ctypes.ArgumentError):
+        return None
+
+
+class ElevationRequired(RuntimeError):
+    """交给 Tk 主线程询问用户，工作线程不得直接请求 UAC。"""
+
+
+def check_privilege(hwnd, own, log):
+    target = window_elevation(hwnd)
+    if own is False and target is True:
+        raise ElevationRequired("游戏权限高于工具。Windows UIPI 可能阻止输入，已暂停演奏。")
+    if target is None or own is None:
+        log(f"权限无法确认（工具：{pa.privilege_label(own)}，目标：{pa.privilege_label(target)}）。"
+            "未自动提权，若无响应请检查游戏权限。")
+
+
+class PrivilegeBar:
+    def __init__(self, parent, instrument, log, close):
+        self.root = parent.winfo_toplevel()
+        self.instrument = instrument
+        self.log = log
+        self.close = close
+        self.elevated = current_elevation()
+        self.busy = False
+        self.row = ttk.Frame(parent)
+        ttk.Label(self.row, text=f"当前权限  ·  {pa.privilege_label(self.elevated)}").pack(side="left")
+        self.button = ttk.Button(self.row, text="已是管理员" if self.elevated else RESTART_LABEL,
+                                 command=self.restart)
+        self.button.pack(side="right")
+        self.set_busy(False)
+
+    def set_busy(self, busy):
+        self.busy = busy
+        self.button.configure(state="disabled" if busy or self.elevated else "normal")
+
+    def restart(self):
+        if self.elevated or self.busy:
+            return
+        try:
+            if relaunch_as_admin(self.instrument, self.root.winfo_id()):
+                self.close()
+            else:
+                self.log("已取消 UAC，当前窗口保持打开。未发送演奏输入。")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("重启失败", f"当前窗口保持打开。\n{exc}", parent=self.root)
+
+    def prompt(self):
+        if messagebox.askyesno(
+                "游戏权限更高，已暂停演奏",
+                "游戏以管理员身份运行，工具当前为普通用户。Windows 的用户界面权限隔离（UIPI）"
+                "可能阻止键鼠输入。本轮已停止。\n\n"
+                f"确认来源可信且需要提升权限后，是否选择「{RESTART_LABEL}」？\n"
+                "重启后不会自动演奏，请重新选择窗口并手动开始。选择「否」可保留当前窗口。",
+                parent=self.root, icon="warning", default="no"):
+            self.restart()
 
 
 def score_choices(here, recent, bundled, extensions=(".txt", ".mid", ".midi")):
@@ -39,6 +153,14 @@ def check_playback_window(keyword):
     if keyword and keyword.casefold() not in pa._win_title(hwnd).casefold():
         raise RuntimeError("前台窗口不匹配，演奏已停止。")
     return hwnd
+
+
+def foreground_guard(keyword, target):
+    """目标来自倒计时结束时的同一次核验。即使标题相同也不跟随其他窗口。"""
+    def guard():
+        if check_playback_window(keyword) != target:
+            raise RuntimeError("前台窗口已切换，演奏已停止。")
+    return guard
 
 
 def progress_row(parent, content, status):

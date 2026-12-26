@@ -154,7 +154,7 @@ def t_mouse_packets():
     with mock.patch.object(ga, "USER32") as u, mock.patch.object(ga, "cursor_pos", return_value=(800, 600)):
         u.SendInput.side_effect = capture
         u.GetSystemMetrics.side_effect = {76: 0, 77: 0, 78: 801, 79: 601}.__getitem__
-        sender = ga.GuitarSender({"G": (800, 600)}, click_hold=0)
+        sender = ga.GuitarSender({"G": (800, 600)}, click_hold=0.001)
         sender.play_events([(0, "move", "G"), (0, "down", "G"), (0, "up", "G")],
                            1, threading.Event(), on_progress=lambda *_: None)
         u.SetCursorPos.assert_not_called()
@@ -171,7 +171,8 @@ def t_progress():
     frames = []
     now = [0.0]
 
-    def advance(target):
+    def advance(target, stop_evt):
+        assert not stop_evt.is_set()
         now[0] = max(now[0], target)
 
     with mock.patch.object(ga, "set_cursor") as move, mock.patch.object(sender, "_click") as click, \
