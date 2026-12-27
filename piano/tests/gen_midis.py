@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """生成一批测试用 MIDI，覆盖解析器要处理的各种情况。
 
-运行：python tests/gen_midis.py
+运行：python tests/gen_midis.py --output-dir <空目录>
 """
 
-import os
+import argparse
+from pathlib import Path
 import struct
-
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def vlq(n):
@@ -30,13 +29,7 @@ def midi(tracks, division=96, fmt=1):
     return header + b"".join(tracks)
 
 
-def write(name, data):
-    path = os.path.join(HERE, name)
-    with open(path, "wb") as f:
-        f.write(data)
-    print("wrote", os.path.basename(path))
-
-
+SAMPLES = {}
 TEMPO = lambda us: b"\xff\x51\x03" + struct.pack(">I", us)[1:]  # noqa: E731
 
 # ------------------------------------------------------------------
@@ -72,7 +65,7 @@ t1 = [
     (0, b"\x81\x43\x40"),   # G4 off tick 336
 ]
 
-write("basic.mid", midi([track(t0), track(t1)], division=96, fmt=1))
+SAMPLES["basic.mid"] = midi([track(t0), track(t1)], division=96, fmt=1)
 
 # ------------------------------------------------------------------
 # tempo_running.mid：format 0，单轨、running status、note-on vel=0 当 note-off、
@@ -95,7 +88,7 @@ t = [
     (240, b"\x45\x00"),       # A4 off tick 960（running status + vel=0）
 ]
 
-write("tempo_running.mid", midi([track(t)], division=480, fmt=0))
+SAMPLES["tempo_running.mid"] = midi([track(t)], division=480, fmt=0)
 
 # ------------------------------------------------------------------
 # hanging.mid：结尾不给 note-off 的音，应该在轨道末尾被收尾
@@ -108,7 +101,7 @@ t = [
     (96, b"\x90\x3e\x64"),  # D4 on tick 96，也不抬起
 ]
 
-write("hanging.mid", midi([track(t)], division=96, fmt=0))
+SAMPLES["hanging.mid"] = midi([track(t)], division=96, fmt=0)
 
 # ------------------------------------------------------------------
 # tempo_track.mid：format 1，tempo 全在单独的轨 0 里，音符在轨 1
@@ -128,7 +121,7 @@ t_note = [
     (288, b"\x80\x3e\x40"),  # D4 off tick 384
 ]
 
-write("tempo_track.mid", midi([track(t_meta), track(t_note)], division=96, fmt=1))
+SAMPLES["tempo_track.mid"] = midi([track(t_meta), track(t_note)], division=96, fmt=1)
 
 # ------------------------------------------------------------------
 # mixed_events.mid：各种非音符事件混在一起，确认解析器不跑偏
@@ -151,4 +144,19 @@ t = [
     (96, b"\x82\x40\x40"),                 # E4 off tick 288
 ]
 
-write("mixed_events.mid", midi([track(t)], division=96, fmt=0))
+SAMPLES["mixed_events.mid"] = midi([track(t)], division=96, fmt=0)
+
+
+def generate(output_dir):
+    """只创建新文件，误传仓库样本目录时也不覆盖原件。"""
+    folder = Path(output_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, data in SAMPLES.items():
+        with (folder / name).open("xb") as dst:
+            dst.write(data)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="在指定目录创建测试 MIDI，不覆盖已有文件。")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    generate(parser.parse_args().output_dir)

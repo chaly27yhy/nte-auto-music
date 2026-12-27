@@ -11,9 +11,8 @@ E3~D#6 的 36 个半音各有独立按键，无需 Shift/Ctrl。程序读取 MID
 
 用法：
   python guitar_keys.py --mapping                  # 看键位表
-  python guitar_keys.py --self-test                # 逻辑自测
+  python guitar_keys.py --self-test --window 异环  # 逻辑自测，不发送按键
   python guitar_keys.py 曲子.mid --dry-run          # 看时间轴
-  python guitar_keys.py 曲子.mid                    # 实际演奏（倒计时内切回游戏，F12 急停）
   python guitar_keys.py 曲子.mid --window 异环      # 前台不是异环就不弹
 
 注意：必须在游戏里先切到「钢琴键模式」（左边菜单那个按钮），和弦圆盘模式用
@@ -90,8 +89,8 @@ def build_actions(timeline, hold=0.12, sustain=False):
     return pa.keyboard_actions(timeline, lambda m: (key_for(m), None), hold, sustain)
 
 
-def print_mapping():
-    print(f"面板音域：{note_label(BASE)} ~ {note_label(BASE + SPAN - 1)}"
+def print_mapping(*, write=print):
+    write(f"面板音域：{note_label(BASE)} ~ {note_label(BASE + SPAN - 1)}"
           f"（MIDI {pa.midi_name(BASE)} ~ {pa.midi_name(BASE + SPAN - 1)}）"
           f"（{SPAN} 个半音，超出部分按八度折叠）\n")
     for row, name in enumerate(ROW_NAMES):
@@ -99,21 +98,21 @@ def print_mapping():
         for idx in range(12):
             midi = BASE + row * 12 + idx
             cells.append(f"{note_label(midi)}={key_label(ROWS[row][idx])}")
-        print(f"{name}  " + "  ".join(cells))
-    print("\n注意：标点键按美式键盘布局；低音行最后一个是 Enter。"
-          "如果对不上，先跑 --self-test 再用游戏里音阶确认一下。")
+        write(f"{name}  " + "  ".join(cells))
+    write("\n注意：标点键按美式键盘布局；低音行最后一个是 Enter。"
+          "如果对不上，先跑 --self-test --window 异环 再用游戏里音阶确认一下。")
 
 
-def show(timeline, limit=40):
+def show(timeline, limit=40, *, write=print):
     total = max(t + d for t, d, m in timeline)
-    print(f"\n时间轴（前 {min(limit, len(timeline))} 个，共 {len(timeline)} 个，总长 {total:.2f}s）")
+    write(f"\n时间轴（前 {min(limit, len(timeline))} 个，共 {len(timeline)} 个，总长 {total:.2f}s）")
     for t, d, m in timeline[:limit]:
         f = fit_range(m)
         tag = "" if f == m else "  (八度折叠)"
-        print(f"  {t:8.3f}s  MIDI {m} {pa.midi_name(m):<4}  面板 {note_label(f):<4}"
+        write(f"  {t:8.3f}s  MIDI {m} {pa.midi_name(m):<4}  面板 {note_label(f):<4}"
               f"  时长{d:5.2f}s → {key_label(key_for(f))}{tag}")
     if len(timeline) > limit:
-        print(f"  …… 后面还有 {len(timeline) - limit} 个音符")
+        write(f"  …… 后面还有 {len(timeline) - limit} 个音符")
 
 
 def self_test():
@@ -143,19 +142,20 @@ def main(argv=None):
     cli_common.configure_utf8()
     ap = argparse.ArgumentParser(
         description="异环吉他自动弹奏（钢琴键模式：36 个独立音键）",
+        allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
     ap.add_argument("song", nargs="?", help="谱子：.mid 或简谱 .txt")
     ap.add_argument("--speed", type=float, default=1.0, help="整体速度倍率")
-    ap.add_argument("--hold", type=float, default=0.12, help="每个音按住多久（秒），默认 0.12")
+    ap.add_argument("--hold", type=float, default=0.12, help="按键时长（秒），默认 0.12，最短 0.05")
     ap.add_argument("--sustain", action="store_true", help="按住到音符实际时长（而不是固定 hold）")
     ap.add_argument("--transpose", type=int, default=0, help="整体移调半音数，默认 0")
     ap.add_argument("--max-notes", type=int, default=0, help="同一时刻最多留几个音（0=不限）")
     ap.add_argument("--melody", action="store_true", help="只弹旋律（= --max-notes 1）")
     ap.add_argument("--countdown", type=float, default=3.0, help="开始前倒计时")
-    ap.add_argument("--window", default=None, help="前台窗口标题包含这个子串才弹")
-    ap.add_argument("--ignore-focus", action="store_true", help="不检查前台窗口")
+    ap.add_argument("--window", default=None, help="前台窗口标题片段，实弹及测试必填")
+    ap.add_argument("--ignore-focus", action="store_true", help="关闭标题与窗口锁定，有误发按键风险")
     ap.add_argument("--post", action="store_true", help="兼容模式：PostMessage 而不是 SendInput")
     ap.add_argument("--no-scancode", action="store_true", help="用虚拟键码而不是扫描码")
     ap.add_argument("--dry-run", action="store_true", help="只打印时间轴，不按键")
@@ -176,8 +176,8 @@ def main(argv=None):
         key = "\r" if args.key_test.lower() in ("enter", "return", "\\r") else args.key_test.upper()
         if len(key) != 1 or key not in "".join(ROWS):
             ap.error("--key-test 需要有效的吉他面板按键（如 L 或 Enter），可用 --mapping 查看。")
-        print(f"{args.countdown:.0f} 秒后按一下「{key_label(key)}」，请切到游戏的钢琴键模式（F12 停止）")
-        actions = [(0, 1, "down", key, None), (max(args.hold, 0.08), 0, "up", key, None)]
+        print(f"{args.countdown:g} 秒后按一下「{key_label(key)}」，请切到游戏的钢琴键模式（F12 停止）")
+        actions = [(0, 1, "down", key, None), (args.hold, 0, "up", key, None)]
         return pa.play_keyboard_cli(args, actions, sender_class=Sender)
     if not args.song:
         ap.print_help()
@@ -210,7 +210,7 @@ def main(argv=None):
         return 0
 
     actions = build_actions(timeline, args.hold, args.sustain)
-    print(f"\n{args.countdown:.0f} 秒后开始，请切到游戏并打开「钢琴键模式」（F12 停止）")
+    print(f"\n{args.countdown:g} 秒后开始，请切到游戏并打开「钢琴键模式」（F12 停止）")
     return pa.play_keyboard_cli(args, actions, speed=args.speed, loop=args.loop, sender_class=Sender)
 
 

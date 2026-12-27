@@ -1,11 +1,13 @@
 @echo off
-rem Ë«»÷´ò¿ªÍ¼ĞÎ½çÃæ£¨²»µ¯ºÚ´°¿Ú£©
-cd /d "%~dp0"
+chcp 65001 >nul
+setlocal DisableDelayedExpansion
 where pythonw >nul 2>nul
-if errorlevel 1 (
-    echo [!] Ã»ÕÒµ½ pythonw£¬¸ÄÓÃÃüÁîĞĞ´°¿ÚÆô¶¯¡£
-    python "gui.py"
-    pause
-    exit /b
-)
-start "" pythonw "gui.py"
+if errorlevel 1 goto console
+start "" pythonw "%~dp0gui.py" %*
+exit /b %errorlevel%
+:console
+echo æ²¡æ‰¾åˆ° pythonwï¼Œæ”¹ç”¨å‘½ä»¤è¡Œçª—å£å¯åŠ¨ã€‚
+python "%~dp0gui.py" %*
+set "rc=%errorlevel%"
+pause
+exit /b %rc%

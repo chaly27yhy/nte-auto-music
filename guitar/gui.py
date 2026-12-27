@@ -9,9 +9,6 @@
 运行：python gui.py   （或双击 启动吉他界面.bat）
 """
 
-import contextlib
-import ctypes
-import io
 import math
 import os
 import queue
@@ -47,6 +44,11 @@ MODES = (
 )
 MODE_LABEL = dict(MODES)
 FRET_NAMES = {name for page in ga.FRET_PAGES.values() for name in page}
+
+
+def song_path(path):
+    """与最近记录使用相同的路径解析规则，保留空输入。"""
+    return os.path.abspath(os.path.expanduser(path)) if path else ""
 
 
 def _text_mode(path):
@@ -96,6 +98,7 @@ def _text_mode(path):
 
 
 def matches_mode(path, mode):
+    path = song_path(path)
     if path.lower().endswith((".mid", ".midi")):
         return mode != "fret"
     if not path.lower().endswith(".txt"):
@@ -135,25 +138,12 @@ def calibration_summary(data, page, mode):
 
 def export_chord_sheet(midi_path, output_path):
     """导出与圆盘试听相同的和弦谱，返回小节数。"""
-    if not os.fspath(midi_path).lower().endswith((".mid", ".midi")):
+    midi_path, output_path = song_path(midi_path), song_path(output_path)
+    if not midi_path.lower().endswith((".mid", ".midi")):
         raise ValueError("请选择 .mid 或 .midi 文件。")
-    if not os.fspath(output_path).lower().endswith(".txt"):
-        raise ValueError("和弦谱必须保存为 .txt 文件。")
-    if os.path.exists(output_path) and os.path.samefile(midi_path, output_path):
-        raise ValueError("不能覆盖原 MIDI 文件。")
     _sheet, progression, text = ga.midi_to_sheet(midi_path)
-    pa.write_text_atomic(output_path, text)
+    ga.save_chord_sheet(midi_path, output_path, text, force=True)  # 另存为对话框已确认覆盖
     return len(progression)
-
-
-def enable_tk_scaling(root):
-    """高分屏下让 Tk 字号正常。"""
-    try:
-        dpi = ctypes.windll.user32.GetDpiForWindow(root.winfo_id())
-        if dpi:
-            root.tk.call("tk", "scaling", dpi / 72.0)
-    except Exception:
-        pass
 
 
 class App:
@@ -188,7 +178,7 @@ class App:
         self.page = tk.IntVar(value=1)
 
         root.title("吉他自动弹奏 · NTE")
-        enable_tk_scaling(root)
+        ui.enable_tk_scaling(root)
 
         outer = ttk.Frame(root)
         outer.pack(fill="both", expand=True, padx=12, pady=10)
@@ -277,7 +267,7 @@ class App:
     def _build_key_params(self, parent):
         frame = ttk.LabelFrame(parent, text="钢琴键模式参数")
         ttk.Label(frame, text="按住时长").pack(side="left", padx=(10, 2), pady=6)
-        ttk.Spinbox(frame, from_=0.02, to=2.0, increment=0.02, textvariable=self.hold,
+        ttk.Spinbox(frame, from_=pa.MIN_HOLD, to=2.0, increment=0.01, textvariable=self.hold,
                     width=5).pack(side="left")
         ttk.Checkbutton(frame, text="按实际时长（长音）", variable=self.sustain).pack(side="left", padx=8)
         ttk.Label(frame, text="移调").pack(side="left", padx=(8, 2))
@@ -335,27 +325,23 @@ class App:
         except queue.Empty:
             pass
 
-    def log_stream(self, text):
-        for line in str(text).splitlines():
-            self.log(line)
-
     def refresh_songs(self):
         mode = self.mode.get()
         recent = pa.load_recent_scores(self.recent_path)
         extensions = (".txt",) if mode == "fret" else (".txt", ".mid", ".midi")
         sample = SAMPLES[mode]
         items = ui.score_choices(HERE, recent, [sample] + songs_for(mode), extensions)
-        items = [p for p in items if matches_mode(p, mode)]
+        items = [song_path(p) for p in items if matches_mode(p, mode)]
         self.combo.configure(values=items)
-        cur = self.path.get()
-        if not cur.strip():
+        cur = song_path(self.path.get().strip())
+        if not cur:
             self.path.set(ui.initial_score(HERE, items, sample))
-        elif os.path.normcase(os.path.abspath(cur)) not in {os.path.normcase(p) for p in items}:
+        elif os.path.normcase(cur) not in {os.path.normcase(p) for p in items}:
             self.path.set(items[0] if items else "")
 
     def _remember(self, path):
         try:
-            pa.record_recent_score(self.recent_path, path)
+            pa.record_recent_score(self.recent_path, song_path(path))
         except (OSError, ValueError) as exc:
             self.log(f"无法保存最近曲谱：{exc}")
         else:
@@ -387,6 +373,7 @@ class App:
         path = filedialog.askopenfilename(initialdir=SONGS,
                                           filetypes=types)
         if path:
+            path = song_path(path)
             if not matches_mode(path, self.mode.get()):
                 message = ("品格圆盘仅支持 .txt 品格谱。" if fret else
                            "曲谱与当前玩法不匹配，请切换到对应玩法后重新选择。")
@@ -399,16 +386,17 @@ class App:
         if self.mode.get() != "chord":
             messagebox.showinfo("导出和弦谱", "请切换到「和弦圆盘」，再选择 MIDI 文件。")
             return
-        path = self.path.get().strip()
+        path = song_path(self.path.get().strip())
         if not path.lower().endswith((".mid", ".midi")) or not os.path.isfile(path):
             messagebox.showinfo("导出和弦谱", "请选择已有的 .mid 或 .midi 文件。")
             return
         dest = filedialog.asksaveasfilename(
-            title="导出和弦谱", initialdir=os.path.dirname(os.path.abspath(path)),
+            title="导出和弦谱", initialdir=os.path.dirname(path),
             initialfile=os.path.splitext(os.path.basename(path))[0] + "_chords.txt",
             defaultextension=".txt", filetypes=[("和弦谱", "*.txt")])
         if not dest:
             return
+        dest = song_path(dest)
         try:
             count = export_chord_sheet(path, dest)
         except Exception as exc:
@@ -455,7 +443,7 @@ class App:
         if not self.ignore_focus.get() and not self.window_title.get().strip():
             messagebox.showwarning("请选择目标窗口", "前台检查已开启，请先扫描窗口或填写游戏标题。")
             return
-        path = self.path.get().strip()
+        path = song_path(self.path.get().strip())
         if not path:
             messagebox.showwarning("没有曲谱", "先选一个曲谱文件。")
             return
@@ -538,8 +526,7 @@ class App:
         if mode == "keys":
             cfg.update(hold=self.hold.get(), sustain=self.sustain.get(),
                        transpose=self.transpose.get(), melody=self.melody.get())
-            if not math.isfinite(cfg["hold"]) or cfg["hold"] <= 0:
-                raise ValueError("按住时长必须大于 0。")
+            pa.cli_common.checked_hold(cfg["hold"])
         else:
             cfg.update(hover=self.hover.get(), switch_lead=self.switch_lead.get(),
                        page=str(self.page.get()))
@@ -585,7 +572,7 @@ class App:
     def _countdown(self, cfg, events):
         if not events:
             raise ValueError("当前曲谱没有可执行的动作。")
-        total = pa.checked_number(events[-1][0] / cfg["speed"], "演奏时长", allow_zero=True)
+        total = pa.checked_number(events[-1][0] / cfg["speed"], "演奏时长")
         self._on_progress(0.0, total)
         for i in range(cfg["countdown"], 0, -1):
             self.q.put(("status", f"{i} 秒后开始，请切到游戏窗口……"))
@@ -611,11 +598,8 @@ class App:
             self.log(f"只弹旋律：{before} → {len(timeline)} 个音符")
         if not timeline:
             raise ValueError("曲谱中没有音符。")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            gk.show(timeline)
-        self.log(buf.getvalue().strip())
         actions = gk.build_actions(timeline, cfg["hold"], cfg["sustain"])
+        gk.show(timeline, write=self.log)
         if not self._countdown(cfg, actions):
             return
         guard = self._guard(cfg)
@@ -631,26 +615,20 @@ class App:
     def _play_wheel(self, cfg):
         path = cfg["path"]
         sheet = cfg["sheet"]
-        sheet.mode = cfg["mode"]
-        if cfg["page"]:
-            sheet.page = cfg["page"]
         events = ga.build_events(sheet, cfg["hover"], cfg["switch_lead"],
-                                 start_page=sheet.page, speed=cfg["speed"])
+                                 start_page=cfg["page"], speed=cfg["speed"])
         beats = sum(b for _n, b, _p in sheet.blocks)
         switches = sum(1 for _t, k, _v in events if k == "switch")
         extra = f"，含 {switches} 次翻页" if switches else ""
         self.log(f"谱子：{os.path.basename(path)}（{ga.MODE_NAMES[sheet.mode]}模式，"
-                 f"起始第 {sheet.page} 页{extra}）")
+                 f"起始第 {cfg['page']} 页{extra}）")
         self.log(f"速度：{sheet.tempo:g} BPM，{beats:g} 拍，pattern={sheet.pattern!r}")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            ga.show_events(events)
-        self.log(buf.getvalue().strip())
+        ga.show_events(events, write=self.log)
         if not self._countdown(cfg, events):
             return
         guard = self._guard(cfg)
         guard()
-        sender = ga.GuitarSender(cfg["coords"], page=sheet.page, hover=cfg["hover"], mode=sheet.mode)
+        sender = ga.GuitarSender(cfg["coords"], page=cfg["page"], hover=cfg["hover"], mode=sheet.mode)
         sender.bind_window(cfg["calibration"], cfg["page"], cfg["target"], self.log)
         self.sender = sender
         while not self.stop_evt.is_set():
@@ -678,63 +656,60 @@ class App:
         self.status.set("正在停止……")
 
     def preview(self):
-        path = self.path.get().strip()
+        path = song_path(self.path.get().strip())
         if not path or not os.path.isfile(path):
             messagebox.showwarning("没有曲谱", "先选一个曲谱文件。")
             return
-        buf = io.StringIO()
+        lines = []
         try:
-            with contextlib.redirect_stdout(buf):
-                speed = self.speed.get()
-                if not math.isfinite(speed) or speed <= 0:
-                    raise ValueError("速度必须大于 0。")
-                if self.mode.get() == "keys":
-                    if path.lower().endswith((".mid", ".midi")):
-                        timeline = pa.read_midi(path)
-                    else:
-                        timeline, _b = pa.read_score(path, gk.BASE)
-                    if self.transpose.get():
-                        timeline = [(t, d, m + self.transpose.get()) for t, d, m in timeline]
-                    if self.melody.get():
-                        timeline = pa.thin_chords(timeline, 1)
-                    if not timeline:
-                        raise ValueError("曲谱中没有音符。")
-                    gk.show(timeline)
-                    events = gk.build_actions(timeline, self.hold.get(), self.sustain.get())
-                    print(f"动作数：{len(events)}")
+            speed = pa.checked_number(self.speed.get(), "速度")
+            mode = self.mode.get()
+            if mode == "keys":
+                if path.lower().endswith((".mid", ".midi")):
+                    timeline = pa.read_midi(path)
                 else:
-                    sheet = self._load_wheel_sheet(path, self.mode.get())
-                    sheet.mode = self.mode.get()
-                    page = str(self.page.get())
-                    events = ga.build_events(sheet, self.hover.get(), self.switch_lead.get(),
-                                             start_page=page, speed=speed)
-                    ga.show_events(events)
-                    try:
-                        print(calibration_summary(ga.load_chords(), page, sheet.mode))
-                    except (OSError, ValueError) as exc:
-                        print(f"无法读取校准文件：{exc}。仅试听无需校准。")
+                    timeline, _b = pa.read_score(path, gk.BASE)
+                transpose = self.transpose.get()
+                if transpose:
+                    timeline = [(t, d, m + transpose) for t, d, m in timeline]
+                if self.melody.get():
+                    timeline = pa.thin_chords(timeline, 1)
+                if not timeline:
+                    raise ValueError("曲谱中没有音符。")
+                events = gk.build_actions(timeline, self.hold.get(), self.sustain.get())
+                gk.show(timeline, write=lines.append)
+                lines.append(f"动作数：{len(events)}")
+            else:
+                sheet = self._load_wheel_sheet(path, mode)
+                if sheet.mode != mode:
+                    raise ValueError(f"模式不一致，请先切换到「{MODE_LABEL[sheet.mode]}」。")
+                page = str(self.page.get())
+                events = ga.build_events(sheet, self.hover.get(), self.switch_lead.get(),
+                                         start_page=page, speed=speed)
+                ga.show_events(events, write=lines.append)
+                try:
+                    lines.append(calibration_summary(ga.load_chords(), page, sheet.mode))
+                except (OSError, ValueError) as exc:
+                    lines.append(f"无法读取校准文件：{exc}。仅试听无需校准。")
+            total = pa.checked_number(events[-1][0] / speed, "演奏时长")
         except Exception as e:
             self.log(f"试听失败：{e}")
             return
         self._remember(path)
         if not self.playing:
-            ui.set_progress(self.progress, self.time_label, 0, events[-1][0] / speed if events else 0)
+            ui.set_progress(self.progress, self.time_label, 0, total)
             self.status.set(f"已试听 {os.path.basename(path)}，共 {len(events)} 个动作。未操作键鼠。")
-        self.log(buf.getvalue().strip())
+        self.log("\n".join(lines).strip())
 
     # ---------- 诊断 ----------
     def show_mapping(self):
-        buf = io.StringIO()
         try:
-            with contextlib.redirect_stdout(buf):
-                if self.mode.get() == "keys":
-                    gk.print_mapping()
-                else:
-                    ga.print_mapping(str(self.page.get()), self.mode.get())
-        except (OSError, ValueError) as exc:
+            if self.mode.get() == "keys":
+                gk.print_mapping(write=self.log)
+            else:
+                ga.print_mapping(str(self.page.get()), self.mode.get(), write=self.log)
+        except (OSError, ValueError, tk.TclError) as exc:
             self.log(f"无法读取校准文件 {ga.CHORDS_FILE}：{exc}")
-            return
-        self.log(buf.getvalue().rstrip())
 
     def diagnose(self):
         lines = []

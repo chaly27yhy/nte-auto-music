@@ -144,9 +144,38 @@ def t_cli_export_and_loop():
         dest = Path(tmp, "sheet.txt")
         assert ga.main([str(source), "--to-sheet", str(dest), "--dry-run"]) == 0
         assert ga.read_sheet(dest).blocks == ga.midi_to_sheet(source)[0].blocks
+        dest.write_text("用户原文件", encoding="utf-8")
+        export = [str(source), "--dry-run", "--to-sheet"]
+        assert ga.main([*export, str(dest)]) == 1
+        assert dest.read_text(encoding="utf-8") == "用户原文件"
+        for name in ("bad.mid", "bad.json", "no_suffix", "bad.txt.exe"):
+            bad = Path(tmp, name)
+            bad.write_bytes(b"original")
+            assert ga.main([*export, str(bad), "--force"]) == 1
+            assert bad.read_bytes() == b"original"
+        assert ga.main([*export, str(dest), "--force"]) == 0
+        assert dest.read_text(encoding="utf-8") == ga.midi_to_sheet(source)[2]
+        assert ga.main([*export, str(source), "--force"]) == 1
         assert ga.main([str(source), "--to-sheet", str(source), "--dry-run"]) == 1
+        assert ga.main([*export, str(Path(tmp, "大写.TXT"))]) == 0
+        assert ga.main([str(dest), "--to-sheet", str(dest), "--dry-run", "--force"]) == 1
+        # 在临时文件写好后、发布前创建同名文件，不能覆盖刚出现的目标。
+        race = Path(tmp, "同名.txt")
+        rename = os.rename
+
+        def create_first(src, dst):
+            race.write_bytes(b"other")
+            rename(src, dst)
+
+        with mock.patch.object(os, "rename", side_effect=create_first):
+            assert ga.main([*export, str(race)]) == 1
+        assert race.read_bytes() == b"other" and not list(Path(tmp).glob(".nte_*.tmp"))
+        alias = Path(tmp, "alias.txt")
+        os.link(source, alias)
+        assert ga.main([*export, str(alias), "--force"]) == 1
+        assert os.path.samefile(source, alias)
         assert source.read_bytes() == Path(MIDI).read_bytes()
-        assert ga.main([str(dest), "--countdown", "0"]) == 1  # 未校准时仍可导出，但不能实弹
+        assert ga.main([str(dest), "--countdown", "0", "--window", "游戏"]) == 1  # 无校准不能实弹
         factory.assert_not_called()
         ga.save_chords({"pages": {"1": {"pos": [[i, i + 1] for i in range(6)]}}})
         first = []
@@ -158,7 +187,8 @@ def t_cli_export_and_loop():
                 stop_evt.set()
 
         factory.return_value.play_events.side_effect = play
-        assert ga.main([str(dest), "--loop", "--countdown", "0"]) == 0
+        with mock.patch.object(ga.cli_common, "playback_target", return_value=(123, mock.Mock())):
+            assert ga.main([str(dest), "--loop", "--countdown", "0", "--window", "游戏"]) == 0
         assert first == [("move", "C"), ("switch", "1")], first
 
 

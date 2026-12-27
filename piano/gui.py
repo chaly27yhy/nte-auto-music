@@ -2,10 +2,8 @@
 """《异环》钢琴自动弹奏界面。运行 python gui.py 或双击「启动界面.bat」。"""
 
 import argparse
-import contextlib
-import io
-import math
 import os
+import queue
 import sys
 import threading
 import traceback
@@ -34,8 +32,12 @@ def score_files():
 class App:
     def __init__(self, root: tk.Tk, recent_path=None):
         self.root = root
+        ui.enable_tk_scaling(root)
         self.recent_path = recent_path or os.path.join(pa.default_state_dir(), "piano_recent.json")
+        self.q = queue.Queue()
         self.stop_evt = threading.Event()
+        self.diagnose_stop = threading.Event()
+        self.diagnosing = False
         self.playing = False
         self.closing = False
 
@@ -78,7 +80,8 @@ class App:
         ttk.Spinbox(row, from_=0.25, to=4.0, increment=0.05, textvariable=self.speed, width=6).pack(side="left", padx=(2, 10))
 
         ttk.Label(row, text="按键时长").pack(side="left")
-        ttk.Spinbox(row, from_=0.02, to=4.0, increment=0.02, textvariable=self.hold, width=6).pack(side="left", padx=(2, 10))
+        ttk.Spinbox(row, from_=pa.MIN_HOLD, to=4.0, increment=0.01, textvariable=self.hold,
+                    width=6).pack(side="left", padx=(2, 10))
 
         ttk.Label(row, text="倒计时").pack(side="left")
         ttk.Spinbox(row, from_=0, to=30, textvariable=self.countdown, width=5).pack(side="left")
@@ -112,7 +115,8 @@ class App:
         self.stop_btn = ttk.Button(row, text="■ 停止 (F12)", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
         ttk.Button(row, text="键位表", command=self.show_mapping).pack(side="left")
-        ttk.Button(row, text="诊断窗口", command=self.diagnose).pack(side="left", padx=6)
+        self.diagnose_btn = ttk.Button(row, text="诊断窗口", command=self.diagnose)
+        self.diagnose_btn.pack(side="left", padx=6)
 
         # 日志
         self.logbox = tk.Text(frm, height=14, wrap="word", state="disabled")
@@ -125,21 +129,50 @@ class App:
         self.progress, self.time_label = ui.progress_row(root, frm, self.status)
         ui.fit_controls(root, self.logbox, 680, 500)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Destroy>", self._on_destroy, add="+")
+        self._poll_id = root.after(80, self._poll)
 
     # ---------- 小工具 ----------
     def log(self, msg: str):
-        if self.closing:
-            return
-
-        def append():
-            self.logbox.configure(state="normal")
-            self.logbox.insert("end", msg + "\n")
-            self.logbox.see("end")
-            self.logbox.configure(state="disabled")
-        self.root.after(0, append)
+        if not self.closing:
+            self.q.put(("log", str(msg)))
 
     def set_status(self, msg: str):
-        self.root.after(0, lambda: self.status.set(msg))
+        self.q.put(("status", msg))
+
+    def _poll(self):
+        self._poll_id = None
+        self._drain_log()
+        if not self.closing or self.playing:
+            self._poll_id = self.root.after(80, self._poll)
+
+    def _drain_log(self):
+        """只有主线程读写 Tk。关窗时等播放线程释放按键，再销毁窗口。"""
+        while True:
+            try:
+                kind, value = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "done":
+                self._done(value)
+                if self.closing:
+                    return
+            elif self.closing:
+                continue
+            elif kind == "progress":
+                self._set_progress(*value)
+            elif kind == "status" and self.playing:
+                self.status.set(value)
+            elif kind == "diagnosed":
+                self.diagnosing = False
+                self.diagnose_btn.configure(state="normal")
+            elif kind == "rewind":
+                self.logbox.yview_moveto(0)
+            elif kind == "log":
+                self.logbox.configure(state="normal")
+                self.logbox.insert("end", value + "\n")
+                self.logbox.see("end")
+                self.logbox.configure(state="disabled")
 
     def refresh_scores(self):
         recent = pa.load_recent_scores(self.recent_path)
@@ -166,7 +199,7 @@ class App:
 
     def _on_progress(self, elapsed, total):
         if not self.closing:
-            self.root.after(0, self._set_progress, elapsed, total)
+            self.q.put(("progress", (elapsed, total)))
 
     def pick(self) -> Optional[str]:
         p = self.path.get().strip()
@@ -244,21 +277,18 @@ class App:
                 messagebox.showerror("参数无效", f"请检查速度与按键时长。\n{exc}")
                 return
         self._remember(p)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
-            total = max(t + d for t, d, m in timeline)
-            limit = 25 if seconds is None else sum(t < seconds for t, _d, _m in timeline)
-            pa.show(timeline, base, limit=limit)
+        folded = sum(1 for _t, _d, m in timeline if pa.fit_range(m, base) != m)
+        total = max(t + d for t, d, m in timeline)
+        limit = 25 if seconds is None else sum(t < seconds for t, _d, _m in timeline)
         self.log(f"—— 试听：{os.path.basename(p)} ——")
         self.log(f"音符 {len(timeline)} 个，时长 {total:.1f}s，base={base}"
                  + (f"，{folded} 个音超出音域，已按八度折叠" if folded else ""))
-        self.log(buf.getvalue().rstrip())
+        pa.show(timeline, base, limit=limit, write=self.log)
         if not self.playing:
             scope = f"前 {seconds} 秒" if seconds is not None else "开头"
             self.status.set(f"已显示{scope}的时间轴。全曲 {len(timeline)} 个音符，静音试听未发送按键。")
             if seconds is not None:
-                self.root.after(0, self.logbox.yview_moveto, 0)  # 新手首次打开时从时间零点开始看
+                self.q.put(("rewind", None))  # 新手首次打开时从时间零点开始看
 
     def show_mapping(self):
         try:
@@ -271,26 +301,30 @@ class App:
             if not got:
                 return
             base = self._effective_base(*got)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            pa.print_mapping(base)
         self.log("—— 键位表 ——")
-        self.log(buf.getvalue().rstrip())
+        pa.print_mapping(base, write=self.log)
 
     def diagnose(self):
         """8 秒内打印前台窗口的标题/进程/管理员状态，方便填窗口标题"""
+        if self.closing or self.diagnosing:
+            return
+        self.diagnosing = True
+        self.diagnose_btn.configure(state="disabled")
         self.log("—— 诊断：8 秒内切到游戏窗口 ——")
 
         def work():
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                pa.probe(8)
-            self.log(buf.getvalue().rstrip())
+            try:
+                pa.probe(8, write=self.log, stop_evt=self.diagnose_stop)
+            except Exception as exc:
+                self.log(f"诊断失败：{exc}")
+            finally:
+                self.q.put(("diagnosed", None))
 
-        threading.Thread(target=work, daemon=True).start()
+        self.diagnose_thread = threading.Thread(target=work, daemon=True)
+        self.diagnose_thread.start()
 
     def start(self):
-        if self.playing:
+        if self.playing or self.closing:
             return
         window = self.window_title.get().strip()
         if not window:
@@ -309,14 +343,13 @@ class App:
                 post=self.post.get(), no_scancode=False, countdown=self.countdown.get(),
                 speed=self.speed.get(), humanize=self.humanize.get())
             hold = self.hold.get()
-            if (not math.isfinite(args.speed) or args.speed <= 0 or args.countdown < 0
-                    or not math.isfinite(hold) or hold <= 0
-                    or not math.isfinite(args.humanize) or args.humanize < 0):
-                raise ValueError
+            pa.checked_number(args.speed, "速度")
+            pa.checked_number(args.countdown, "倒计时", allow_zero=True)
+            pa.checked_number(args.humanize, "随机抖动", allow_zero=True)
             actions = pa.build_actions(timeline, base, hold, self.sustain.get())
             total = pa.checked_number(actions[-1][0] / args.speed, "演奏时长")
-        except (tk.TclError, ValueError, OverflowError):
-            messagebox.showerror("参数无效", "速度和按键时长必须大于 0，倒计时应为非负整数。")
+        except (tk.TclError, ValueError, OverflowError) as exc:
+            messagebox.showerror("参数无效", f"请检查速度、按键时长和倒计时。\n{exc}")
             return
         self._remember(p)
         self._set_progress(0.0, total)
@@ -329,8 +362,8 @@ class App:
         self.privileges.set_busy(True)
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        t = threading.Thread(target=self._run, args=(actions, args), daemon=True)
-        t.start()
+        self.thread = threading.Thread(target=self._run, args=(actions, args), daemon=True)
+        self.thread.start()
 
     def _run(self, actions, args):
         sender = None
@@ -366,33 +399,53 @@ class App:
             result = "弹奏失败，请检查日志。"
         finally:
             self.stop_evt.set()  # 结束本轮的 F12 监听
-            if sender:
-                sender.release_all()
-            self.root.after(0, self._done, result)
+            try:
+                if sender:
+                    sender.release_all()
+            except Exception as exc:
+                result = f"松键失败，请检查按键状态：{exc}"
+                self.log(result)
+            self.q.put(("done", result))
 
     def _done(self, result=None):
         self.playing = False
+        if self.closing:
+            self.root.destroy()
+            return
         self.privileges.set_busy(False)
         self.status.set(str(result) if result else "弹奏结束。")
         if result is not None:
             self._set_progress(0.0, 0.0)
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
-        if self.closing:
-            self.root.destroy()
-        elif isinstance(result, ui.ElevationRequired):
+        if isinstance(result, ui.ElevationRequired):
             self.privileges.prompt()
 
     def stop(self):
+        if not self.playing or self.closing or self.stop_evt.is_set():
+            return
         self.stop_evt.set()
         self.set_status("正在停止…")
         self.log("[停止] 已请求停止")
 
     def on_close(self):
+        if self.closing:
+            return
         self.closing = True
+        self.diagnose_stop.set()
         self.stop_evt.set()
         if not self.playing:
             self.root.destroy()
+
+    def _on_destroy(self, event):
+        # 测试窗口或宿主也可能直接 destroy，不经过 WM_DELETE_WINDOW。
+        if event.widget is self.root:
+            self.closing = True
+            self.diagnose_stop.set()
+            self.stop_evt.set()
+            if self._poll_id is not None:
+                self.root.after_cancel(self._poll_id)
+                self._poll_id = None
 
 
 def main(quick_preview=False):

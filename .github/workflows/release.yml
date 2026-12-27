@@ -17,10 +17,10 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           architecture: x64
@@ -81,7 +81,7 @@ jobs:
               if list(app.rglob("chords*.json")) != [config] or json.loads(config.read_text(encoding="utf-8")) != {"pages": {}}:
                   raise SystemExit("Do not publish machine-specific calibration")
               subprocess.run([app / "NTE-Auto-Music.exe", "--self-check"], cwd=dest, check=True, timeout=60)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: NTE-Auto-Music-win64
           path: |
@@ -98,7 +98,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: NTE-Auto-Music-win64
       - name: Verify downloaded artifact

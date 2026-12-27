@@ -66,7 +66,7 @@ python guitar/guitar_auto.py guitar/songs/crosspage.txt --dry-run
 python guitar/guitar_auto.py guitar/songs/fret_example.txt --mode fret --dry-run
 ```
 
-`--dry-run` 不能与 `--self-test`、`--click-test`、`--key-test` 或 `--calibrate` 同用。吉他 MIDI 导出仍可搭配 `--to-sheet`。更多参数见[钢琴命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/piano/README.md)和[吉他命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/guitar/README.md)。
+命令行实弹和测试默认需要 `--window "异环"` 或其他匹配游戏标题的片段。显式指定 `--ignore-focus` 会取消标题匹配和窗口锁定，存在误操作风险。`--dry-run` 不能与 `--self-test`、`--click-test`、`--key-test` 或 `--calibrate` 同用。吉他 MIDI 导出可搭配 `--to-sheet 新文件.txt`，覆盖已有文本文件需显式加 `--force`。更多参数见[钢琴命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/piano/README.md)和[吉他命令行手册](https://github.com/chaly27yhy/nte-auto-music/blob/main/guitar/README.md)。
 
 ## 本地验证与构建
 

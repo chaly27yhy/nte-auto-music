@@ -1,13 +1,8 @@
 @echo off
-rem °Ñ .mid / .txt ÇúÆ×ÎÄ¼şÍÏµ½±¾ÎÄ¼şÉÏ£¬µ¹¼ÆÊ±ºó×Ô¶¯µ¯×à
-rem ²»ÍÏÎÄ¼şÖ±½ÓË«»÷ = µ¯ scores\twinkle.txt
-cd /d "%~dp0"
-set "SONG=%~1"
-if not defined SONG set "SONG=scores\twinkle.txt"
-echo.
-echo ÇúÄ¿£º"%SONG%"
-echo 5 Ãëºó¿ªÊ¼¡£ÇëÔÚÕâ 5 ÃëÄÚÇĞµ½ÓÎÏ·ÀïµÄ¸ÖÇÙ½çÃæ£¨F12 ÖĞÍ¾Í£Ö¹£©¡£
-echo.
-python "piano_auto.py" "%SONG%" --countdown 5 %2 %3
-echo.
+chcp 65001 >nul
+setlocal DisableDelayedExpansion
+echo è¯·ç”¨ --window "æ¸¸æˆæ ‡é¢˜" æŒ‡å®šå‰å°çª—å£ï¼Œæˆ–ç”¨ --dry-run é™éŸ³é¢„è§ˆã€‚F12 æ€¥åœã€‚
+python "%~dp0piano_auto.py" --default-song "%~dp0scores\twinkle.txt" --countdown 5 %*
+set "rc=%errorlevel%"
 pause
+exit /b %rc%

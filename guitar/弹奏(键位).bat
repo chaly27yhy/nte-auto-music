@@ -1,8 +1,8 @@
 @echo off
-chcp 936 >nul
-cd /d "%~dp0"
-set "SONG=%~1"
-if "%SONG%"=="" set "SONG=..\piano\scores\twinkle.txt"
-echo ÇëÔÚµ¹¼ÆÊ±ÄÚÇĞ»ØÓÎÏ·µÄ¼ªËû¸ÖÇÙ¼üÄ£Ê½£»F12 ¼±Í£¡£
-python "guitar_keys.py" "%SONG%" --countdown 5 %2 %3 %4 %5 %6 %7
+chcp 65001 >nul
+setlocal DisableDelayedExpansion
+echo å‰ä»–é’¢ç´é”®æ¨¡å¼ã€‚è¯·ç”¨ --window "æ¸¸æˆæ ‡é¢˜" æŒ‡å®šå‰å°çª—å£ï¼Œæˆ–ç”¨ --dry-run é™éŸ³é¢„è§ˆã€‚F12 æ€¥åœã€‚
+python "%~dp0guitar_keys.py" --default-song "%~dp0..\piano\scores\twinkle.txt" --countdown 5 %*
+set "rc=%errorlevel%"
 pause
+exit /b %rc%

@@ -56,9 +56,11 @@ def self_check():
 
 def choose_instrument():
     import tkinter as tk
+    from piano.gui_common import enable_tk_scaling
 
     root = tk.Tk()
     root.withdraw()
+    left, top, width, height = enable_tk_scaling(root)
     root.title(TITLE)
     root.resizable(False, False)
     chosen = None
@@ -113,9 +115,10 @@ def choose_instrument():
 
     root.bind("<Escape>", lambda event: root.destroy())
     root.update_idletasks()
-    x = max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)
-    y = max(0, (root.winfo_screenheight() - root.winfo_reqheight()) // 2)
-    root.geometry(f"+{x}+{y}")
+    max_width, max_height = root.maxsize()
+    w, h = min(root.winfo_reqwidth(), max_width), min(root.winfo_reqheight(), max_height)
+    x, y = left + (width - w) // 2, top + (height - h) // 2
+    root.geometry(f"{w}x{h}+{x}+{y}")
     root.deiconify()
     root.mainloop()
     return chosen

@@ -45,4 +45,4 @@ sender.release_all()
 root.destroy()
 
 print("events:", events)
-print("PostMessage 模式 OK" if events else "Tk 没收到（仅供参考，不算失败）")
+print("PostMessage 模式 OK" if events else "SKIP: Tk 未收到窗口消息，无法确认兼容模式")

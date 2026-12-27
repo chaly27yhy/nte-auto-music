@@ -21,11 +21,204 @@ sys.path.insert(0, str(ROOT))
 import launcher  # noqa: E402
 
 
+class BatchTests(unittest.TestCase):
+    def test_utf8_and_full_forwarding(self):
+        scripts = sorted(ROOT.glob("*/*.bat"))
+        self.assertEqual(len(scripts), 9)
+        for script in scripts:
+            with self.subTest(script=script.name):
+                text = script.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("@echo off\nchcp 65001 >nul\n"))
+                self.assertIn("%*", text)
+                self.assertNotRegex(text, r"%~?[1-9]")
+
+    @staticmethod
+    def run_bat(script, args, cwd):
+        command = f'cmd.exe /d /s /c ""{script}" {subprocess.list2cmdline(args)}"'
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+                   PATH=os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"])
+        return subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, timeout=20,
+                              capture_output=True, encoding="utf-8", errors="replace")
+
+    def test_arguments_and_exit_codes_in_cmd(self):
+        # 复制入口并替换 Python 端，哪怕将来又截断了 --dry-run 也不会实际操作键鼠。
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "中文 (空 格) !")
+            folder.mkdir()
+            for name in ("piano_auto", "guitar_auto", "guitar_keys", "_live_check"):
+                (folder / (name + ".py")).write_text(
+                    "import json,sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(37)\n", encoding="utf-8")
+            for path in ROOT.glob("*/*.bat"):
+                if path.name.startswith("启动"):
+                    continue
+                with self.subTest(script=path.name):
+                    script = Path(shutil.copyfile(path, folder / path.name))
+                    args = [str(folder / "自选 曲谱 (1)!.txt"), "--countdown", "0", "--speed", "1.1",
+                            "--limit", "2", "--loop", "--window", "游戏 窗口", "--dry-run"]
+                    result = self.run_bat(script, args, tmp)
+                    self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+                    argv = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[")))
+                    self.assertEqual(argv[-len(args):], args)
+
+    def test_sample_defaults_and_dry_run_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for script in ("piano/拖入曲谱弹奏.bat", "guitar/弹奏示范.bat", "guitar/弹奏(品格).bat",
+                           "guitar/弹奏(键位).bat", "guitar/检查跨页.bat"):
+                with self.subTest(script=script):
+                    result = self.run_bat(ROOT / script, ["--dry-run"], tmp)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("时间轴", result.stdout)
+            for script, flag in (("测试鼠标.bat", "--click-test"), ("校准和弦.bat", "--calibrate")):
+                with self.subTest(script=script):
+                    result = self.run_bat(ROOT / "guitar" / script, ["--dry-run"], tmp)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("不能与 " + flag, result.stderr)
+
+
 class PlaybackSafetyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         piano, guitar = launcher.load_guis()
-        cls.pa, cls.ga, cls.gk = piano.pa, guitar.ga, guitar.gk
+        cls.pa, cls.ga, cls.gk, cls.ui = piano.pa, guitar.ga, guitar.gk, piano.ui
+
+    def live_cases(self):
+        piano = str(ROOT / "piano/scores/twinkle.txt")
+        wheel = str(ROOT / "guitar/songs/example.txt")
+        return ((self.pa, [piano]), (self.pa, ["--self-test"]),
+                (self.gk, [piano]), (self.gk, ["--key-test", "L"]),
+                (self.ga, [wheel]), (self.ga, ["--click-test", "G"]))
+
+    def test_window_required_before_loading_devices_or_calibration(self):
+        with mock.patch.object(self.pa, "start_panic", side_effect=AssertionError), \
+                mock.patch.object(self.ga, "load_chords", side_effect=AssertionError), \
+                mock.patch.object(self.pa, "read_score", side_effect=AssertionError):
+            for module, argv in (*self.live_cases(), (self.gk, ["--self-test"]), (self.ga, ["--self-test"])):
+                for suffix in ([], ["--window", "  "]):
+                    with self.subTest(module=module.__name__, argv=argv, suffix=suffix), \
+                            contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                        module.main(argv + suffix)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("--window", err.getvalue())
+                    if not suffix:
+                        self.assertIn("--ignore-focus", err.getvalue())
+
+    def test_piano_self_test_countdown(self):
+        with mock.patch.object(self.pa, "start_panic"), \
+                mock.patch.object(self.pa.cli_common, "countdown", return_value=False) as countdown, \
+                mock.patch.object(self.pa, "_make_sender", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for options, seconds in (([], 3), (["--countdown", "2.5"], 2.5), (["--countdown", "0"], 0)):
+                self.assertEqual(self.pa.main(["--self-test", "--window", "游戏", *options]), 0)
+                self.assertEqual(countdown.call_args.args[0], seconds)
+
+    def test_keyboard_hold_minimum_in_cli_and_engine(self):
+        for module in (self.pa, self.gk):
+            with self.subTest(module=module.__name__), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as exc:
+                module.main(["--mapping", "--hold", "0.049"])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("0.05", err.getvalue())
+        for sustain in (True, False):
+            for build in (lambda h: self.pa.build_actions([(0, 0.001, 60)], 48, h, sustain),
+                          lambda h: self.gk.build_actions([(0, 0.001, 60)], h, sustain)):
+                with self.assertRaisesRegex(ValueError, "0.05"):
+                    build(0.049)
+                self.assertEqual(build(0.05)[-1][0], 0.05)
+
+    def test_output_callbacks_leave_process_stdout_untouched(self):
+        notes = [(0, 0.1, 60)]
+        events = [(0, "move", "G"), (0.05, "down", "G")]
+        with mock.patch.object(self.ga, "load_chords", return_value={"pages": {}}), \
+                mock.patch.object(self.pa, "is_elevated", return_value=False):
+            for function, args in ((self.pa.show, (notes, 48)), (self.pa.print_mapping, (48,)),
+                                   (self.pa.probe, (0,)), (self.gk.show, (notes,)), (self.gk.print_mapping, ()),
+                                   (self.ga.show_events, (events,)), (self.ga.print_mapping, ())):
+                lines = []
+                with self.subTest(function=function), contextlib.redirect_stdout(io.StringIO()) as out:
+                    function(*args, write=lines.append)
+                    self.assertEqual(out.getvalue(), "")
+                    function(*args)
+                    self.assertTrue(lines)
+                    self.assertEqual(out.getvalue(), "\n".join(lines) + "\n")
+        stop = threading.Event()
+        stop.set()
+        with mock.patch.object(self.pa, "foreground_hwnd", side_effect=AssertionError):
+            self.pa.probe(8, write=mock.Mock(side_effect=AssertionError), stop_evt=stop)
+
+    def test_cli_privilege_and_window_mismatch_block_all_senders(self):
+        data = {"pages": {"1": {"pos": [[i, i] for i in range(6)]}}}
+        with mock.patch.object(self.pa, "start_panic"), \
+                mock.patch.object(self.ga, "load_chords", return_value=data), \
+                mock.patch.object(self.pa, "_make_sender", side_effect=AssertionError), \
+                mock.patch.object(self.ga, "GuitarSender", side_effect=AssertionError), \
+                mock.patch.object(self.pa, "foreground_hwnd", return_value=123), \
+                mock.patch.object(self.pa, "window_pid", return_value=os.getpid() + 1), \
+                mock.patch.object(self.pa, "_win_title", return_value="NTE 游戏"), \
+                mock.patch.object(self.ui, "current_elevation", return_value=False), \
+                mock.patch.object(self.ui, "window_elevation", return_value=True), \
+                mock.patch.object(self.ui, "relaunch_as_admin", side_effect=AssertionError):
+            for module, argv in self.live_cases():
+                for options, message in ((["--window", "无关标题"], "不匹配"),
+                                         (["--window", "nte"], "UIPI"), (["--ignore-focus"], "UIPI")):
+                    with self.subTest(module=module.__name__, argv=argv, options=options), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(module.main([*argv, "--countdown", "0", *options]), 1)
+                    self.assertIn(message, out.getvalue())
+                    if message == "UIPI":
+                        self.assertIn("UAC", out.getvalue())
+
+    def test_same_title_window_switch_during_live_cli(self):
+        data = {"pages": {"1": {"pos": [[i, i] for i in range(6)]}}}
+        for module, argv in self.live_cases():
+            with self.subTest(module=module.__name__, argv=argv), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(self.pa, "start_panic"), mock.patch.object(self.pa, "_sleep_until"), \
+                    mock.patch.object(self.pa, "foreground_hwnd", return_value=101) as hwnd, \
+                    mock.patch.object(self.pa, "window_pid", return_value=os.getpid() + 1), \
+                    mock.patch.object(self.pa, "_win_title", return_value="NTE 游戏"), \
+                    mock.patch.object(self.ui, "window_elevation", return_value=False), \
+                    mock.patch.object(self.ga, "load_chords", return_value=data), \
+                    mock.patch.object(self.ga, "set_cursor") as move, \
+                    mock.patch.object(self.ga, "send_mouse", side_effect=AssertionError), \
+                    mock.patch.object(self.pa, "_make_sender") as make:
+                def switch(*_):
+                    hwnd.return_value = 202
+
+                make.return_value.key_down.side_effect = switch
+                move.side_effect = switch
+                self.assertEqual(module.main([*argv, "--countdown", "0", "--window", "nte"]), 1)
+                self.assertIn("前台窗口已切换", out.getvalue())
+                if module is self.ga:
+                    move.assert_called_once()
+                    make.assert_not_called()
+                else:
+                    self.assertEqual(make.call_args.kwargs["hwnd"], 101)
+                    make.return_value.key_down.assert_called_once()
+                    make.return_value.release_all.assert_called_once()
+
+    def test_cli_ignore_focus_warns_before_countdown_and_checks_privilege(self):
+        data = {"pages": {"1": {"pos": [[i, i] for i in range(6)]}}}
+        with mock.patch.object(self.pa, "start_panic"), \
+                mock.patch.object(self.ga, "load_chords", return_value=data), \
+                mock.patch.object(self.pa, "_make_sender"), mock.patch.object(self.pa, "play"), \
+                mock.patch.object(self.ga, "GuitarSender"), \
+                mock.patch.object(self.ui, "check_playback_window", return_value=123) as check, \
+                mock.patch.object(self.ui, "window_elevation", return_value=None), \
+                mock.patch.object(self.ui, "foreground_guard", side_effect=AssertionError):
+            for module, argv in self.live_cases():
+                with self.subTest(module=module.__name__, argv=argv), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, \
+                        mock.patch.object(self.pa.cli_common, "countdown") as countdown:
+                    def ready(seconds, *_):
+                        self.assertEqual(seconds, 1.5)
+                        self.assertIn("--ignore-focus", out.getvalue())
+                        self.assertIn("风险", out.getvalue())
+                        return True
+                    countdown.side_effect = ready
+                    self.assertEqual(module.main([*argv, "--countdown", "1.5", "--ignore-focus"]), 0)
+                    countdown.assert_called_once()
+                    check.assert_called_with(None)
+                    self.assertIn("权限无法确认", out.getvalue())
 
     def test_stop_during_final_wait_drops_event(self):
         for progress in (None, mock.Mock()):
@@ -65,16 +258,19 @@ class PlaybackSafetyTests(unittest.TestCase):
     def test_stop_releases_held_input_without_starting_another_action(self):
         listeners = []
         with mock.patch.object(self.pa, "start_panic", side_effect=listeners.append), \
+                mock.patch.object(self.ui, "check_playback_window", return_value=123), \
+                mock.patch.object(self.ui, "window_elevation", return_value=False), \
                 mock.patch.object(self.gk, "Sender") as factory, contextlib.redirect_stdout(io.StringIO()):
             sender = factory.return_value
             sender.key_down.side_effect = lambda _: listeners[0].set()
-            self.assertEqual(self.gk.main(["--key-test", "l", "--countdown", "0"]), 0)
+            self.assertEqual(self.gk.main(["--key-test", "l", "--countdown", "0", "--window", "游戏"]), 0)
             sender.key_down.assert_called_once_with("L")
             sender.release_all.assert_called_once()
 
         stop = threading.Event()
-        wheel = self.ga.GuitarSender({}, click_hold=0.001)
-        with mock.patch.object(self.ga, "send_mouse", side_effect=lambda _: stop.set()) as mouse:
+        wheel = self.ga.GuitarSender({"G": (10, 20)}, click_hold=0.001)
+        with mock.patch.object(self.ga, "cursor_pos", return_value=(10, 20)), \
+                mock.patch.object(self.ga, "send_mouse", side_effect=lambda _: stop.set()) as mouse:
             wheel.play_events([(0, "down", "G"), (0, "up", "G")], 1, stop)
         self.assertEqual(mouse.call_args_list, [mock.call(self.ga.MOUSEEVENTF_RIGHTDOWN),
                                                 mock.call(self.ga.MOUSEEVENTF_RIGHTUP)])
@@ -108,15 +304,9 @@ class PlaybackSafetyTests(unittest.TestCase):
                 mock.patch.object(self.ga, "load_chords", return_value=data), \
                 mock.patch.object(self.ga, "_beep", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()):
-            for module, argv in (
-                (self.pa, [str(ROOT / "piano/scores/twinkle.txt")]),
-                (self.pa, ["--self-test"]),
-                (self.gk, [str(ROOT / "piano/scores/twinkle.txt")]),
-                (self.ga, [str(ROOT / "guitar/songs/example.txt")]),
-                (self.gk, ["--key-test", "L"]), (self.ga, ["--click-test", "G"]),
-            ):
+            for module, argv in self.live_cases():
                 with self.subTest(module=module.__name__, argv=argv):
-                    self.assertEqual(module.main(argv), 0)
+                    self.assertEqual(module.main([*argv, "--window", "游戏"]), 0)
 
 
 class PrivilegeTests(unittest.TestCase):
@@ -294,6 +484,41 @@ class PrivilegeTests(unittest.TestCase):
 
 
 class LauncherTests(unittest.TestCase):
+    def test_scaling_and_work_area_limit(self):
+        piano, guitar = launcher.load_guis()
+        ui = piano.ui
+        with mock.patch.object(ctypes, "WinDLL") as dll:
+            def fill(handle, info):
+                self.assertEqual(handle, 123)
+                value = ctypes.cast(info, ctypes.POINTER(ui._MonitorInfo)).contents
+                self.assertEqual(value.cbSize, ctypes.sizeof(value))
+                value.rcWork = ui.wt.RECT(-800, 10, 0, 580)
+                return True
+
+            dll.return_value.MonitorFromWindow.return_value = 123
+            dll.return_value.GetMonitorInfoW.side_effect = fill
+            self.assertEqual(ui.work_area(mock.Mock()), (-800, 10, 800, 570))
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ui, "work_area", return_value=(-800, 10, 800, 570)), \
+                mock.patch.object(ctypes.windll.user32, "GetDpiForWindow", return_value=144):
+            for gui in (piano, guitar):
+                with self.subTest(gui=gui.__name__):
+                    root = tk.Tk()
+                    root.withdraw()
+                    app = gui.App(root, recent_path=str(Path(tmp, "recent.json")))
+                    try:
+                        self.assertAlmostEqual(float(root.tk.call("tk", "scaling")), 2, delta=0.05)
+                        self.assertEqual(root.maxsize(), (776, 498))
+                        self.assertTrue(all(a <= b for a, b in zip(root.minsize(), root.maxsize())))
+                        widgets = root.winfo_children()
+                        for w in widgets:
+                            widgets.extend(w.winfo_children())
+                        holds = [w for w in widgets if isinstance(w, ui.ttk.Spinbox)
+                                 and str(w["textvariable"]) == str(app.hold)]
+                        self.assertEqual([float(w["from"]) for w in holds], [0.05])
+                    finally:
+                        app.on_close()
+
     def test_arguments(self):
         self.assertFalse(any(vars(launcher.parse_args([])).values()))
         for option in ("piano", "guitar", "self-check"):
@@ -381,8 +606,7 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(len(created), 1)
                     self.assertEqual(Path(app.recent_path).parent, Path(tmp, "nte-auto-music"))
                     self.assertFalse(messages.mock_calls)
-                    if gui is guitar:
-                        app._drain_log()
+                    app._drain_log()
                     output = app.logbox.get("1.0", "end")
                     self.assertIn("动作数：84" if gui is guitar else "音符 42 个", output)
                     if instrument == "preview":
@@ -485,7 +709,7 @@ class ResourceTests(unittest.TestCase):
         self.chords.parent.mkdir(parents=True)
         self.chords.write_text('{"pages": {}}', encoding="utf-8")
         self.local = Path(tmp.name, "local")
-        self.fallback = self.local / "nte-auto-music" / "chords.json"
+        self.legacy = self.local / "nte-auto-music" / "chords.json"
         for patch in (
             mock.patch.dict(os.environ, LOCALAPPDATA=str(self.local)),
             mock.patch.object(sys, "frozen", True, create=True),
@@ -494,6 +718,7 @@ class ResourceTests(unittest.TestCase):
         ):
             patch.start()
             self.addCleanup(patch.stop)
+        self.fallback = Path(self.ga._fallback_file(str(self.chords)))
 
     def test_source_ignores_bundle_paths(self):
         with mock.patch.object(sys, "frozen", False):
@@ -618,6 +843,45 @@ assert ga.main(["guitar/songs/example.txt", "--dry-run"]) == 0
             self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
             self.chords.write_text('{"pages": {}, "screen": [800, 600]}', encoding="utf-8")
             self.assertEqual(Path(self.ga.resolve_chords_file()), self.chords)
+
+    def test_two_read_only_installations_keep_independent_calibrations(self):
+        other = self.portable.parent / "另一份" / "guitar" / "chords.json"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(self.chords.read_bytes())
+        originals = {p: p.read_bytes() for p in (self.chords, other)}
+        self.legacy.parent.mkdir(parents=True)
+        self.legacy.write_text('{"pages": {}, "screen": [900, 800]}', encoding="utf-8")
+        legacy = self.legacy.read_bytes()
+        paths = {}
+        with mock.patch.object(self.ga, "CHORDS_FILE"), \
+                mock.patch.object(os, "access", side_effect=lambda path, _: Path(path) not in (self.chords.parent, other)):
+            for i, portable in enumerate(originals, 1):
+                with mock.patch.object(sys, "executable", str(portable.parents[1] / "app.exe")):
+                    self.ga.CHORDS_FILE = self.ga.resolve_chords_file()
+                    self.assertEqual(self.ga.load_chords(), {"pages": {}})
+                    self.ga.save_chords({"pages": {"1": {"pos": [[i, i]], "names": ["G"]}}})
+                    paths[portable] = Path(self.ga.CHORDS_FILE)
+                    self.assertEqual(paths[portable].parent, self.legacy.parent)
+            self.assertNotEqual(*paths.values())
+            for i, portable in enumerate(originals, 1):
+                with mock.patch.object(sys, "executable", str(portable.parents[1] / "app.exe")):
+                    self.ga.CHORDS_FILE = self.ga.resolve_chords_file()
+                    self.assertEqual(Path(self.ga.CHORDS_FILE), paths[portable])
+                    self.assertEqual(self.ga.page_slots(self.ga.load_chords(), "1"), [[i, i]])
+                    self.assertEqual(portable.read_bytes(), originals[portable])
+            self.assertEqual(self.legacy.read_bytes(), legacy)
+
+    def test_legacy_fallback_must_match_and_is_never_overwritten(self):
+        self.legacy.parent.mkdir(parents=True)
+        saved = {"pages": {}, "screen": [800, 600], "_fallback_for": self.ga._file_version(self.chords)}
+        self.legacy.write_text(json.dumps(saved), encoding="utf-8")
+        with mock.patch.object(os, "access", return_value=False):
+            self.assertEqual(Path(self.ga.resolve_chords_file()), self.legacy)
+            with mock.patch.object(self.ga, "CHORDS_FILE", str(self.legacy)):
+                self.ga.save_chords({"pages": {}, "screen": [1280, 720]})
+                self.assertEqual(Path(self.ga.resolve_chords_file()), self.fallback)
+                self.assertEqual(self.ga.load_chords()["screen"], [1280, 720])
+            self.assertEqual(json.loads(self.legacy.read_text(encoding="utf-8")), saved)
 
     def test_missing_portable_file_and_first_save_denied(self):
         self.chords.unlink()

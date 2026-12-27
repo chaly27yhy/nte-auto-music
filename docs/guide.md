@@ -124,7 +124,7 @@ MIDI 解析会合并各轨的音符与速度事件，跳过第 10 通道打击�
 
 **转换精度。** 程序按 MIDI 原始 tick 每 4 拍划分一小节，避免取整后的速度造成多余小节。音符按与该小节重叠的拍长加权，兼顾低音和实际出现的组成音，从 24 个和弦里选择。可识别五度和弦和 Cadd9。空小节沿用上一和弦，开头空小节用 C。导出文本只写第一个速度，未指定时按 120 BPM。变速、三拍子和纯旋律可能需要手工核对。
 
-源码版也可在仓库根目录用自带测试 MIDI 演练。下面的命令只写入指定的文本文件并打印时间轴，文件名已存在时请先换名。
+源码版也可在仓库根目录用自带测试 MIDI 演练。下面的命令只写入指定的文本文件并打印时间轴，仅支持 `.txt` 输出。已有文件默认受保护，确认需要替换时再加 `--force`。
 
 ```powershell
 python guitar/guitar_auto.py guitar/tests/chord_prog.mid --to-sheet demo_chords.txt --dry-run
@@ -197,7 +197,7 @@ Zero:4
 | 吉他最近曲谱 | `%LOCALAPPDATA%\nte-auto-music\guitar_recent.json` | 三种玩法共用同一份历史 |
 | 便携版圆盘校准 | `guitar\chords.json` | 新包从空页开始，保存扇区像素、可用的相对坐标、主屏尺寸和虚拟桌面范围 |
 | 源码版圆盘校准 | `guitar\chords.local.json` | 首次保存前读取 `guitar\chords.json`。本机副本不进入 Git 或便携包 |
-| 只读目录下的校准 | `%LOCALAPPDATA%\nte-auto-music\chords.json` | 「环境检查」可查看当前实际路径 |
+| 只读目录下的校准 | `%LOCALAPPDATA%\nte-auto-music\chords-<目录标识>.json` | 每份安装独立保存。「环境检查」可查看实际路径 |
 | 导出的和弦谱 | 保存时选定的 `.txt` | 独立文件，删除最近记录不会删除曲谱 |
 
 如果系统没有设置 `LOCALAPPDATA`，用户数据目录会退回 `~/.nte-auto-music`。同一 Windows 用户运行源码版和便携版时会共用最近记录，也可能共用回退校准。自检和读取校准不会创建试写文件。校准和演奏不截取屏幕、不读取游戏内存。

@@ -19,6 +19,52 @@ ERROR_CANCELLED = 1223
 RESTART_LABEL = "以管理员身份重启（UAC）"
 
 
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = (("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT), ("dwFlags", wt.DWORD))
+
+
+def work_area(root):
+    """取窗口所在显示器的可用工作区，排除任务栏，保留副屏的负坐标。"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        monitor = user32.MonitorFromWindow
+        monitor.argtypes = (wt.HWND, wt.DWORD)
+        monitor.restype = wt.HMONITOR
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(info)
+        get_info = user32.GetMonitorInfoW
+        get_info.argtypes = (wt.HMONITOR, ctypes.POINTER(_MonitorInfo))
+        get_info.restype = wt.BOOL
+        handle = monitor(root.winfo_id(), 2)  # MONITOR_DEFAULTTONEAREST
+        if handle and get_info(handle, ctypes.byref(info)):
+            r = info.rcWork
+            if r.right > r.left and r.bottom > r.top:
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except (AttributeError, OSError, ctypes.ArgumentError, tk.TclError):
+        pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def enable_tk_scaling(root):
+    """在创建控件前设置 Tk 字号和窗口上限，为边框和标题栏留出空间。"""
+    dpi = 96
+    try:
+        get_dpi = ctypes.windll.user32.GetDpiForWindow
+        get_dpi.argtypes = (wt.HWND,)
+        get_dpi.restype = wt.UINT
+        current = get_dpi(root.winfo_id())
+        if current:
+            dpi = current
+            root.tk.call("tk", "scaling", dpi / 72.0)
+    except (AttributeError, OSError, ctypes.ArgumentError, tk.TclError):
+        pass
+    area = work_area(root)
+    root.maxsize(max(1, area[2] - round(16 * dpi / 96)),
+                 max(1, area[3] - round(48 * dpi / 96)))
+    return area
+
+
 class _ShellExecuteInfo(ctypes.Structure):
     _fields_ = (("cbSize", wt.DWORD), ("fMask", wt.ULONG), ("hwnd", wt.HWND),
                 ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
@@ -181,8 +227,8 @@ def fit_controls(root, logbox, width, height):
     root.update_idletasks()
     width = max(width, root.winfo_reqwidth())
     height = max(height, root.winfo_reqheight() - logbox.winfo_reqheight() // 2)
-    root.minsize(min(width, root.winfo_screenwidth() - 32),
-                 min(height, root.winfo_screenheight() - 96))
+    max_width, max_height = root.maxsize()
+    root.minsize(min(width, max_width), min(height, max_height))
 
 
 def set_progress(bar, label, elapsed, total):

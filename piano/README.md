@@ -2,7 +2,7 @@
 
 [返回工具箱](../README.md) · [吉他指南](../guitar/README.md)
 
-钢琴模块读取 MIDI 或 UTF-8 简谱，将音高映射到三排键盘上的 36 个半音。支持预览时间轴、调整速度、移调、自动选择音域和精简同时发声的音符。运行环境为 Windows、Python 3.8+ 和 tkinter，无第三方依赖。
+钢琴模块读取格式 0 或 1 的 MIDI（每拍 tick 计时）或 UTF-8 简谱，将音高映射到三排键盘上的 36 个半音。支持预览时间轴、调整速度、移调、自动选择音域和精简同时发声的音符。运行环境为 Windows、Python 3.8+ 和 tkinter，无第三方依赖。
 
 > **输入风险**　模拟键盘操作可能触发 ACE 等反作弊系统，存在账号受限或封禁风险。请遵守游戏规则。不确定是否允许自动化时，仅使用「试听」、`--mapping` 或 `--dry-run`。
 
@@ -25,7 +25,12 @@ python gui.py
 
 **最近打开**　浏览、成功试听或开始弹奏会把曲谱移到列表顶部。下拉框合并最近 10 条路径和 `scores/` 中的文件，隐藏已不存在的文件并去重。历史存放在 `%LOCALAPPDATA%\nte-auto-music\piano_recent.json`，没有该环境变量时使用 `~/.nte-auto-music/piano_recent.json`。退出界面后删除该文件即可清空历史。
 
-**拖放启动**　将曲谱文件拖到 `拖入曲谱弹奏.bat` 会在 5 秒倒计时后实际发送按键。直接双击该脚本使用 `scores/twinkle.txt`。需要先检查时间轴时，请使用图形界面或下方的预览命令。
+**批处理启动**　`拖入曲谱弹奏.bat` 接受带空格或中文的曲谱路径，省略曲谱时用 `scores/twinkle.txt`。脚本默认倒计时 5 秒。只拖入文件或直接双击时没有指定目标窗口，会提示并退出。可在 PowerShell 中显式指定预览或实弹。
+
+```powershell
+.\拖入曲谱弹奏.bat "scores\twinkle.txt" --speed 0.9 --dry-run
+.\拖入曲谱弹奏.bat "scores\twinkle.txt" --window "异环" --countdown 5
+```
 
 ## 键位与音域
 
@@ -77,7 +82,7 @@ base 48
 | `-`、`r`、`rest` | 休止，可用 `-:2` 指定拍数 |
 | `# 注释`、`; 注释` | 行首井号后留空格，行内注释用分号，避免与升号混淆 |
 
-**小写 b 表示降音级。** `b1` 到 `b7` 均按当前 `base` 计算，可写 `b3'`、`b7,`。绝对音名用大写 `B3`、`B7`、`Bb3`。例如 `base 48` 时，`b3` 是 MIDI 51，`B3` 是 MIDI 59。拍数不可为负，BPM、速度倍率和按键时长均须为有限正数。
+**小写 b 表示降音级。** `b1` 到 `b7` 均按当前 `base` 计算，可写 `b3'`、`b7,`。绝对音名用大写 `B3`、`B7`、`Bb3`。例如 `base 48` 时，`b3` 是 MIDI 51，`B3` 是 MIDI 59。拍数不可为负，BPM 和速度倍率须为有限正数。固定按键时长至少为 0.05 秒。
 
 独立的小节线会被忽略。文本谱按顺序读取单音，同时发声的多轨曲谱请使用 MIDI。
 
@@ -98,9 +103,10 @@ python piano_auto.py --probe 8
 
 ### 实际演奏
 
-以下命令会发送按键。`--window` 匹配标题子串，不区分大小写。`--post --window` 会将消息发给倒计时结束时核对过的前台窗口，切到另一个同名窗口也会停止。
+以下命令会发送按键。**实弹和 `--self-test` 默认都要求 `--window`**，按标题片段匹配，不区分大小写。倒计时结束时核对目标窗口和权限，切到另一个同名窗口也会停止。`--post` 只会向核对过的句柄发送消息。工具权限低于游戏时会停止并提示处理方式。
 
 ```powershell
+python piano_auto.py --self-test --window "异环" --countdown 5
 python piano_auto.py scores/twinkle.txt --window "异环" --countdown 5
 python piano_auto.py scores/ode_to_joy.txt --window "异环" --speed 0.9 --sustain --limit 15
 ```
@@ -111,9 +117,10 @@ python piano_auto.py scores/ode_to_joy.txt --window "异环" --speed 0.9 --susta
 | `--transpose N` | 整体移调 N 个半音，默认 0 |
 | `--max-notes N`、`--melody` | 同时保留最高 N 个音，0 表示不限。后者等价于保留 1 个 |
 | `--speed 1.0` | 速度倍率，0.5 为半速，2 为倍速 |
-| `--hold 0.08`、`--sustain` | 固定按住秒数，或使用音符时长。实际时长模式将单音限制在 0.05 至 4 秒，再按速度缩放 |
+| `--hold 0.08`、`--sustain` | 固定按键时长下限为 0.05 秒，长音模式将单音限制在 0.05 至 4 秒。两者都按速度缩放，同键连击可能提前抬键 |
 | `--humanize 0.01` | 为按键时间加入最多 0.01 秒的随机偏移，默认关闭 |
-| `--countdown 3`、`--window "异环"` | 设置倒计时和前台标题限制。标题限制默认关闭 |
+| `--countdown 3`、`--window "异环"` | 实弹和试音阶默认倒计时 3 秒，可显式指定 0。请填写游戏窗口标题片段 |
+| `--ignore-focus` | 显式关闭标题匹配和窗口锁定，有向其他窗口误发按键的风险。仍检查权限和工具自身窗口 |
 | `--limit N`、`--loop` | 按起音时间截取前 N 秒，或循环演奏。正在演奏时按 F12 停止 |
 | `--post`、`--no-scancode` | 分别选择 PostMessage 窗口消息或虚拟键码。默认使用 SendInput 扫描码 |
 | `--dry-run`、`--help` | 只打印时间轴或显示完整帮助 |
@@ -128,4 +135,4 @@ python piano_auto.py scores/ode_to_joy.txt --window "异环" --speed 0.9 --susta
 python tests\run_all.py
 ```
 
-自测会生成测试 MIDI，并检查解析、36 键映射、动作顺序、窗口扫描、历史、进度、GUI 和窗口消息。真实 SendInput 测试只在能确认焦点的专用窗口内运行。CI 或非交互桌面会跳过真实输入。**`python piano_auto.py --self-test` 会直接发送音阶按键**，请勿将其用作离线自测。
+自测在临时目录生成 5 个 MIDI 并逐字节核对仓库样本，同时检查解析、36 键映射、动作顺序、窗口扫描、历史、进度、GUI 和窗口消息。真实 SendInput 测试只在能确认焦点的专用窗口内运行。CI 或非交互桌面会跳过真实输入。**`python piano_auto.py --self-test --window "异环"` 会在倒计时后实弹音阶**，请勿将其用作离线自测。

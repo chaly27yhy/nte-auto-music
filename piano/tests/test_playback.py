@@ -1,9 +1,11 @@
-"""按键冲突、调度边界和前台绑定回归测试。不发送系统输入。"""
+"""MIDI、按键冲突、调度边界和前台绑定回归测试。不发送系统输入。"""
 
 import contextlib
 import io
 import itertools
+import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import threading
@@ -12,6 +14,61 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import piano_auto as pa
+import gui_common as ui
+
+
+class MidiTests(unittest.TestCase):
+    header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, 96)
+    end = b"\0\xff\x2f\0"
+
+    def read(self, data):
+        with mock.patch("builtins.open", return_value=io.BytesIO(data)):
+            return pa.read_midi_ticks("test.mid")
+
+    @staticmethod
+    def track(body):
+        return b"MTrk" + struct.pack(">I", len(body)) + body
+
+    def test_extended_header_and_unknown_chunk(self):
+        original = Path(__file__).with_name("basic.mid").read_bytes()
+        extra = b"MThd" + struct.pack(">I", 9) + original[8:14] + b"abc"
+        extra += b"JUNK" + struct.pack(">I", 2) + b"xy" + original[14:]
+        self.assertEqual(self.read(extra), self.read(original))
+        self.assertEqual(pa._vlq(b"\xff\xff\xff\x7f", 0), (0x0fffffff, 4))
+
+    def test_every_truncated_prefix_is_rejected(self):
+        for name in ("basic", "tempo_running", "hanging", "tempo_track", "mixed_events"):
+            data = Path(__file__).with_name(name + ".mid").read_bytes()
+            for size in range(len(data)):
+                with self.subTest(name=name, size=size), self.assertRaisesRegex(ValueError, "MIDI"):
+                    self.read(data[:size])
+
+    def test_header_counts_and_chunk_lengths(self):
+        track = self.track(self.end)
+        for length, fmt, count, division, body in (
+                (5, 0, 1, 96, track), (1000, 0, 1, 96, track),
+                (6, 2, 1, 96, track), (6, 99, 1, 96, track), (6, 1, 0, 96, b""),
+                (6, 0, 2, 96, track * 2), (6, 1, 2, 96, track),
+                (6, 1, 1, 96, track * 2), (6, 0, 1, 0, track), (6, 0, 1, 0x8001, track),
+                (6, 0, 1, 96, track + b"MTr"), (6, 0, 1, 96, track + b"JUNK\xff\xff\xff\xff"),
+                (6, 0, 1, 96, track + self.header)):
+            with self.subTest(length=length, fmt=fmt, count=count, body=body), \
+                    self.assertRaisesRegex(ValueError, "MIDI"):
+                self.read(b"MThd" + struct.pack(">IHHH", length, fmt, count, division) + body)
+
+    def test_malformed_event_after_valid_notes_never_returns_partial_score(self):
+        good = b"\0\x90\x3c\x40\x60\x80\x3c\0"
+        for bad in (b"\x80", b"\x80\x80\x80\x80\0", b"\0", b"\0\xff", b"\0\xff\x80\0",
+                    b"\0\xff\x01\x80", b"\0\xff\x01\x02a", b"\0\xff\x51\x02ab",
+                    b"\0\xff\x51\x03\0\0\0", b"\0\xff\x2f\x01a", self.end + good,
+                    b"\0\xf0\x03ab", b"\0\xf7\x80", b"\0\xf1", b"\0\xc0", b"\0\xd1",
+                    b"\0\x90\x3c", b"\0\x80\xff\0", b"\0\x90\0\x80", b"\0\x01",
+                    b"\0\xff\x01\0\0\x3c\x7f", b"\0\xf7\0\0\x3c\x7f"):
+            with self.subTest(event=bad), self.assertRaisesRegex(ValueError, "MIDI"):
+                self.read(self.header + self.track(good + bad))
+        for body in (b"", b"\0\x3c\x40"):
+            with self.assertRaisesRegex(ValueError, "MIDI"):
+                self.read(self.header + self.track(body))
 
 
 class ScoreTests(unittest.TestCase):
@@ -75,6 +132,15 @@ class ScoreTests(unittest.TestCase):
                 self.assertFalse(sender.mock_calls)
         with self.assertRaises(ValueError):
             list(pa.scheduled_events([(100,)], 5e-324, threading.Event()))
+
+    def test_zero_duration_loop_and_empty_iterator_do_not_send(self):
+        sender = mock.Mock()
+        sender.key_down.side_effect = AssertionError("零时长不得发键")
+        with self.assertRaisesRegex(ValueError, "循环时长"):
+            pa.play([(0, 1, "down", "A", None)], 1, 0, threading.Event(), sender, loop=True)
+        with mock.patch("builtins.print", side_effect=AssertionError("空迭代器不得重复播放")):
+            pa.play(iter(()), 1, 0, threading.Event(), sender, loop=True)
+        self.assertFalse(sender.mock_calls)
 
     def test_sleep_deadlines_and_cooperative_stop(self):
         for invalid in (float("inf"), float("-inf"), float("nan")):
@@ -161,6 +227,8 @@ class KeyboardTests(unittest.TestCase):
         args = pa.parse_args(["--post", "--window", "游戏", "--countdown", "0"])
         sender = mock.Mock()
         with mock.patch.object(pa, "start_panic"), mock.patch.object(pa, "_win_title", return_value="游戏"), \
+                mock.patch.object(pa, "window_pid", return_value=os.getpid() + 1), \
+                mock.patch.object(ui, "window_elevation", return_value=False), \
                 mock.patch.object(pa, "find_window", side_effect=AssertionError("不能二次枚举")), \
                 mock.patch.object(pa, "foreground_hwnd", side_effect=[101, 101, 101, 202]), \
                 contextlib.redirect_stdout(io.StringIO()):

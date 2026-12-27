@@ -18,6 +18,41 @@ ga, gk, pa = gui.ga, gui.gk, gui.pa
 
 
 class WheelTests(unittest.TestCase):
+    def test_strum_required_even_after_rounding_or_limit(self):
+        with self.assertRaisesRegex(ValueError, "休止"):
+            ga.parse_sheet("pattern ----\nG:4")
+        for sheet in (ga.Sheet(pattern="--", blocks=[("G", 4, "1")]),
+                      ga.parse_sheet("G:0"), ga.parse_sheet("G:0.001"),
+                      ga.parse_sheet("pattern ---D\npage 2\nC7:1")):
+            with self.subTest(blocks=sheet.blocks), self.assertRaisesRegex(ValueError, "扫弦"):
+                ga.build_events(sheet, start_page="1")
+        with self.assertRaisesRegex(ValueError, "总时长"):
+            ga.check_strums([(0, "move", "G"), (0, "down", "G")], 1)
+        song = str(HERE.parent / "songs" / "example.txt")
+        with mock.patch.object(ga, "load_chords", side_effect=AssertionError), \
+                mock.patch.object(pa, "start_panic", side_effect=AssertionError):
+            for options in (["--dry-run"], ["--window", "游戏"], ["--window", "游戏", "--page", "2"]):
+                with self.subTest(options=options), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(ga.main([song, "--limit", "0.001", "--loop", *options]), 1)
+                    self.assertIn("没有扫弦动作", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ga.main([song, "--limit", "0.05", "--loop", "--dry-run"]), 0)
+
+    def test_limit_rechecked_after_loop_page_change(self):
+        song = str(HERE.parent / "songs" / "example.txt")
+        data = {"pages": {"1": {"pos": [[i, i] for i in range(6)]}}}
+        with mock.patch.object(ga, "load_chords", return_value=data), \
+                mock.patch.object(pa, "start_panic"), mock.patch.object(ga, "GuitarSender") as factory, \
+                mock.patch.object(ga.cli_common, "playback_target", return_value=(77, mock.Mock())), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            sender = factory.return_value
+            sender.page = 2  # 下一轮的翻页会把首扫推到截取范围以外。
+            sender.play_events.side_effect = [None, AssertionError("不应进入无扫弦的下一轮")]
+            rc = ga.main([song, "--limit", "0.1", "--loop", "--window", "游戏", "--countdown", "0"])
+            self.assertEqual(rc, 1)
+            self.assertIn("没有扫弦动作", out.getvalue())
+            sender.play_events.assert_called_once()
+
     def test_page_and_mode_validation(self):
         for mode, pages in (("chord", ga.CHORD_PAGES), ("fret", ga.FRET_PAGES)):
             for page, names in pages.items():
@@ -151,6 +186,7 @@ class WheelTests(unittest.TestCase):
         with mock.patch.object(ga.time, "perf_counter", side_effect=lambda: now[0]), \
                 mock.patch.object(pa, "_sleep_until", side_effect=advance), \
                 mock.patch.object(ga, "set_cursor", side_effect=late_move), \
+                mock.patch.object(ga, "cursor_pos", return_value=(10, 20)), \
                 mock.patch.object(sender, "_click", side_effect=lambda _: clicks.append(now[0])):
             for _ in range(2):
                 sender.play_events([(0, "move", "G"), (0.05, "down", "G")], 2, stop)
@@ -164,7 +200,7 @@ class WheelTests(unittest.TestCase):
                 mock.patch.object(ga, "cursor_pos", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             for argv in ([song, "--page", "5", "--dry-run"], ["--mapping", "0"],
-                         ["--click-test", "C9", "--page", "1"], ["--calibrate", "7"]):
+                         ["--click-test", "C9", "--page", "1", "--window", "游戏"], ["--calibrate", "7"]):
                 self.assertEqual(ga.main(argv), 1)
         self.assertIn("页码", output.getvalue())
         self.assertIn("不属于", output.getvalue())
@@ -181,21 +217,21 @@ class KeyTests(unittest.TestCase):
                 self.assertIn("MIDI 48 C3", out.getvalue())
                 self.assertIn("面板 C4", out.getvalue())
                 self.assertNotIn("MIDI 50", out.getvalue())
-                self.assertEqual(gk.main([str(path), "--limit", "0.6"]), 0)
+                self.assertEqual(gk.main([str(path), "--limit", "0.6", "--window", "游戏"]), 0)
                 self.assertEqual([a[3] for a in play.call_args.args[1]], ["L", "L"])
                 path.write_text("-:5 C3:1", encoding="utf-8")
-                self.assertEqual(gk.main([str(path), "--limit", "0.1"]), 1)
+                self.assertEqual(gk.main([str(path), "--limit", "0.1", "--window", "游戏"]), 1)
                 play.assert_called_once()
 
     def test_key_test_normalization_and_whitelist(self):
         with mock.patch.object(pa, "play_keyboard_cli", return_value=0) as play, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             for value, key in (("l", "L"), ("L", "L"), ("Return", "\r"), ("eNtEr", "\r"), (";", ";")):
-                self.assertEqual(gk.main(["--key-test", value]), 0)
+                self.assertEqual(gk.main(["--key-test", value, "--window", "游戏"]), 0)
                 self.assertEqual([a[3] for a in play.call_args.args[1]], [key, key])
             for bad in ("Z", "", "AA"):
                 with self.assertRaises(SystemExit):
-                    gk.main(["--key-test", bad])
+                    gk.main(["--key-test", bad, "--window", "游戏"])
             self.assertEqual(play.call_count, 5)
 
     def test_simultaneous_and_folded_collisions(self):

@@ -16,9 +16,9 @@
 用法：
   python guitar_auto.py --calibrate 1              # 第一次用：校准第 1 页（和弦模式）
   python guitar_auto.py --calibrate 1 --mode fret  # 品格模式第 1 页（位置相同可跳过）
-  python guitar_auto.py --click-test G             # 测一下：选中 G 并下扫一次
+  python guitar_auto.py --click-test G --window 异环  # 选中 G 并下扫一次
   python guitar_auto.py songs/example.txt --dry-run     # 看时间轴，不动鼠标
-  python guitar_auto.py songs/example.txt               # 实际演奏（3 秒倒计时，F12 急停）
+  python guitar_auto.py songs/example.txt --window 异环 # 实际演奏（3 秒倒计时，F12 急停）
 
 谱子格式（.txt）：
   mode chord              # chord（默认）或 fret
@@ -39,6 +39,7 @@ pattern 的长度就是一小节里的槽位数，8 个字符 = 八分音符扫�
 
 import argparse
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -98,23 +99,40 @@ def _file_version(path):
         return None
 
 
+def _fallback_file(portable):
+    """按安装目录隔离，原文件缺失或无法 stat 时也不会共用可写文件。"""
+    folder = os.path.normcase(os.path.realpath(os.path.dirname(portable)))
+    identity = hashlib.sha256(os.fsencode(folder)).hexdigest()[:24]
+    return os.path.join(pa.default_state_dir(), f"chords-{identity}.json")
+
+
+def _can_write(path):
+    return (os.access(os.path.dirname(path), os.W_OK)
+            and (not os.path.exists(path) or os.access(path, os.W_OK)))
+
+
+def _matches_version(path, portable):
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8-sig") as src:
+            saved = json.load(src)
+        version = _file_version(portable)
+        return version is not None and isinstance(saved, dict) and saved.get("_fallback_for") == version
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def resolve_chords_file():
-    """只读选址。Windows ACL 可能与 os.access 不同，实际保存时再尝试原子写入。"""
+    """只读选址。兼容旧版回退文件，但只有能确认归属时才读取，保存时不再写入旧路径。"""
     portable = _preferred_file()
-    fallback = os.path.join(pa.default_state_dir(), "chords.json")
-    if not os.access(os.path.dirname(portable), os.W_OK):
+    fallback = _fallback_file(portable)
+    if not os.path.isfile(fallback):
+        legacy = os.path.join(pa.default_state_dir(), "chords.json")
+        if _matches_version(legacy, portable):
+            return legacy
+    if not _can_write(portable) or _matches_version(fallback, portable):
         return fallback
-    if os.path.exists(portable) and not os.access(portable, os.W_OK):
-        return fallback
-    if os.path.isfile(fallback):
-        try:
-            with open(fallback, encoding="utf-8-sig") as src:
-                saved = json.load(src)
-            version = _file_version(portable)
-            if version and isinstance(saved, dict) and saved.get("_fallback_for") == version:
-                return fallback
-        except (OSError, ValueError, RecursionError):
-            pass
     return portable
 
 
@@ -174,6 +192,7 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_ABSOLUTE = 0x8000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
+CURSOR_TOLERANCE = 2  # 屏幕像素，每个方向分别核验
 
 if sys.platform != "win32":  # pragma: no cover
     print("这个工具是 Windows 专用的（SendInput 鼠标模拟）。")
@@ -253,7 +272,7 @@ def set_cursor(x, y):
                            "Windows UIPI 可能阻止输入，可在界面选择「以管理员身份重启（UAC）」。")
 
     px, py = cursor_pos()
-    if abs(px - x) <= 2 and abs(py - y) <= 2:
+    if abs(px - x) <= CURSOR_TOLERANCE and abs(py - y) <= CURSOR_TOLERANCE:
         return
     if not USER32.SetCursorPos(x, y):
         raise RuntimeError(
@@ -261,7 +280,7 @@ def set_cursor(x, y):
             "请检查鼠标是否被锁定。默认以普通权限运行，游戏权限更高时可按需通过 UAC 重启。"
         )
     px, py = cursor_pos()
-    if abs(px - x) > 2 or abs(py - y) > 2:
+    if abs(px - x) > CURSOR_TOLERANCE or abs(py - y) > CURSOR_TOLERANCE:
         raise RuntimeError(f"移动鼠标到 ({x}, {y}) 失败：现在在 ({px}, {py})")
 
 
@@ -345,6 +364,8 @@ def parse_sheet(text, *, default_mode="chord"):
 def validate_pattern(pattern):
     if not pattern or any(ch not in "DU-" for ch in pattern.upper()):
         raise ValueError("扫弦节奏 pattern 只能使用 D、U 和 -，且不能为空。")
+    if not pattern.strip("-"):
+        raise ValueError("扫弦节奏 pattern 至少需要一次 D 或 U，不能全是休止。")
 
 
 def read_sheet(path, *, default_mode="chord"):
@@ -475,9 +496,28 @@ def midi_to_sheet(path, pattern="D-DU-UDU", beats_per_bar=4):
     return parse_sheet(text), progression, text
 
 
+def save_chord_sheet(midi_path, output_path, text, *, force=False):
+    """CLI 和另存为对话框共用扩展名及原文件保护。"""
+    if os.path.splitext(output_path)[1].lower() != ".txt":
+        raise ValueError("和弦谱必须保存为 .txt 文件。")
+    if os.path.exists(output_path) and os.path.samefile(midi_path, output_path):
+        raise ValueError("不能覆盖原 MIDI 文件。")
+    try:
+        pa.write_text_atomic(output_path, text, overwrite=force)
+    except FileExistsError as exc:
+        raise ValueError(f"目标文件已存在：{output_path}。如确认覆盖，请显式添加 --force。") from exc
+
+
 FLIP_HOLD = 0.05
 FLIP_GAP = 0.14
 MIN_HOVER = 0.01
+
+
+def check_strums(events, speed):
+    """仅移动或翻页不构成演奏。首扫也需要悬停，所以有效轮次必有正时长。"""
+    if not any(kind in ("down", "up") for _, kind, _ in events):
+        raise ValueError("当前时间段没有扫弦动作，请检查拍数、pattern 或 --limit。")
+    pa.checked_number(events[-1][0] / speed, "扫弦总时长")
 
 
 def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None, *,
@@ -539,6 +579,7 @@ def build_events(sheet, hover=0.05, switch_lead=0.45, start_page=None, *,
             last_strum = ts
             available = ts + click
         t = pa.checked_number(t + dur, "曲谱总时长")
+    check_strums(events, speed)
     return events
 
 
@@ -687,14 +728,16 @@ def _write_chords(target, data):
 
 def save_chords(data):
     global CHORDS_FILE
-    fallback = os.path.join(pa.default_state_dir(), "chords.json")
-    target = _preferred_file() if CHORDS_FILE == fallback else CHORDS_FILE
+    portable = _preferred_file()
+    fallback = _fallback_file(portable)
+    legacy = os.path.join(pa.default_state_dir(), "chords.json")
+    target = portable if CHORDS_FILE in (fallback, legacy) else CHORDS_FILE
     version = _file_version(target)
     # 旧源码配置仍可读取。首次保存时写入已忽略的副本，保留受版本控制的空页。
     folder = os.path.join(pa.app_root(), "guitar")
     if not getattr(sys, "frozen", False) and target == os.path.join(folder, "chords.json"):
         target = os.path.join(folder, "chords.local.json")
-    if target != fallback:
+    if _can_write(target):
         try:
             _write_chords(target, data)
             CHORDS_FILE = target
@@ -829,11 +872,15 @@ def _beep(freq=880, ms=120):
 
 def calibrate(page, names=None, mode="chord", *, window=None):
     page_key = validate_page(page, mode)
-    names = names or page_table(page, mode)
+    expected = page_table(page, mode)
+    names = expected if names is None else list(names)
     if len(names) != 6:
         raise ValueError("校准应提供 6 个扇区名称。")
     for name in names:
         validate_page(page_key, mode, name)
+    if names != expected:
+        raise ValueError(f"第 {page_key} 页扇区名称和顺序必须与内置表一致（从上方顺时针）："
+                         + "、".join(expected))
     data = load_for_calibration()
     points = []
     target = rect = None
@@ -864,7 +911,6 @@ def calibrate(page, names=None, mode="chord", *, window=None):
         print(f"  [OK] 「{name}」= ({x}, {y})")
         time.sleep(0.8)
     data = with_calibration(data, page_key, mode, points, rect, shared=False)
-    data["pages"][page_key]["names"] = list(names)
     save_chords(data)
 
     print(f"\n已保存到 {CHORDS_FILE}（屏幕 {data['screen'][0]}x{data['screen'][1]}）")
@@ -873,44 +919,44 @@ def calibrate(page, names=None, mode="chord", *, window=None):
     return 0
 
 
-def _print_table(mode, page=None):
+def _print_table(mode, page=None, *, write=print):
     table = FRET_PAGES if mode == "fret" else CHORD_PAGES
     title = MODE_NAMES.get(mode, mode)
     for pkey in sorted(table, key=int):
         mark = " ←" if page is not None and str(page) == pkey else ""
-        print(f"\n第 {pkey} 页{mark}（{title}模式）")
+        write(f"\n第 {pkey} 页{mark}（{title}模式）")
         for sector, name in zip(WHEEL_ORDER, table[pkey]):
-            print(f"  {sector:<3} {name}")
+            write(f"  {sector:<3} {name}")
 
 
-def print_mapping(page=None, mode="chord"):
+def print_mapping(page=None, mode="chord", *, write=print):
     if page is not None:
         validate_page(page, mode)
     data = load_chords()
     if not calibrated_pages(data):
-        print("还没有校准坐标。下面是游戏里的圆盘布局，校准前先对照一下：")
-        _print_table(mode, page)
+        write("还没有校准坐标。下面是游戏里的圆盘布局，校准前先对照一下：")
+        _print_table(mode, page, write=write)
         if getattr(sys, "frozen", False):
-            print("\n请点击「按窗口自动估算」或「2 点快速校准（上 + 下）」，验证后保存。")
+            write("\n请点击「按窗口自动估算」或「2 点快速校准（上 + 下）」，验证后保存。")
         else:
-            print("\n校准命令：python guitar_auto.py --calibrate 1")
-        print("（两种模式共用坐标，校准一次即可。）")
+            write("\n校准命令：python guitar_auto.py --calibrate 1")
+        write("（两种模式共用坐标，校准一次即可。）")
         return
     if data.get("screen"):
-        print(f"最近一次校准的屏幕：{data['screen'][0]}x{data['screen'][1]}")
+        write(f"最近一次校准的屏幕：{data['screen'][0]}x{data['screen'][1]}")
     if data.get("wheel_page"):
         source = data["wheel_page"]
         kind = "客户区相对坐标，保留绝对位置" if data["pages"][source].get("relative") else "绝对坐标"
-        print(f"和弦与品格的所有页共用第 {source} 页的校准（{kind}）。")
-    print(f"\n圆盘布局（{MODE_NAMES.get(mode, mode)}模式，扇区按 上→右上→右下→下→左下→左上）：")
-    _print_table(mode, page)
-    print("\n已保存的绝对坐标：")
+        write(f"和弦与品格的所有页共用第 {source} 页的校准（{kind}）。")
+    write(f"\n圆盘布局（{MODE_NAMES.get(mode, mode)}模式，扇区按 上→右上→右下→下→左下→左上）：")
+    _print_table(mode, page, write=write)
+    write("\n已保存的绝对坐标：")
     for pkey, entry in data["pages"].items():
         if not isinstance(entry, dict):
             continue
         labels = page_table(pkey, mode) or entry.get("names") or []
         pos = entry.get("pos") or []
-        print(f"  第 {pkey} 页：" + "  ".join(
+        write(f"  第 {pkey} 页：" + "  ".join(
             f"{name}={tuple(pos[i]) if i < len(pos) and pos[i] else '未校准'}"
             for i, name in enumerate(labels)
         ))
@@ -1003,16 +1049,15 @@ class GuitarSender:
                 hover_until = time.perf_counter() + self.hover
             elif kind == "switch":
                 self._switch_to(val, stop_evt, guard)
-            else:
-                if self._window:
-                    # 同一和弦可能扫很多次。两次扫弦之间移动了窗口也要跟随。
-                    pos = self._position(val)
-                    if not pos:
-                        raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
-                    if pos != selected:
-                        set_cursor(*pos)
-                        selected = pos
-                        hover_until = time.perf_counter() + self.hover
+            elif kind in ("down", "up"):
+                # 同一和弦可能扫很多次。两次扫弦之间移动了窗口也要跟随。
+                pos = self._position(val)
+                if not pos:
+                    raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
+                if self._window and pos != selected:
+                    set_cursor(*pos)
+                    selected = pos
+                    hover_until = time.perf_counter() + self.hover
                 # 系统翻页或移动可能比预定时间更慢。确保光标实际到达后仍有悬停时间。
                 if hover_until is not None:
                     pa._sleep_until(hover_until, stop_evt)
@@ -1023,27 +1068,41 @@ class GuitarSender:
                         guard()
                         if stop_evt.is_set():
                             return
-                self._click("down" if kind == "down" else "up")
+                    if self._window and self._position(val) != pos:
+                        raise RuntimeError("悬停时游戏窗口已移动，已停止扫弦。")
+                # 悬停期间或同一扇区两次扫弦之间，用户或游戏都可能挪走光标。
+                try:
+                    x, y = cursor_pos()
+                except OSError as exc:
+                    raise RuntimeError("无法读取实际光标位置，已停止扫弦，未点击。") from exc
+                if abs(x - pos[0]) > CURSOR_TOLERANCE or abs(y - pos[1]) > CURSOR_TOLERANCE:
+                    raise RuntimeError(f"光标偏移超过 {CURSOR_TOLERANCE} 像素：目标 {tuple(pos)}，"
+                                       f"实际 ({x}, {y})，已停止扫弦，未点击。")
+                if stop_evt.is_set():
+                    return
+                self._click(kind)
+            else:
+                raise ValueError(f"未知圆盘动作：{kind}")
 
 
-def show_events(events, limit=40):
+def show_events(events, limit=40, *, write=print):
     total = events[-1][0] if events else 0.0
-    print(f"\n时间轴（前 {min(limit, len(events))} 个，共 {len(events)} 个，总长 {total:.2f}s）")
+    write(f"\n时间轴（前 {min(limit, len(events))} 个，共 {len(events)} 个，总长 {total:.2f}s）")
     for t, kind, val in events[:limit]:
         label = {"move": "移到", "down": "下扫", "up": "上扫", "switch": "翻页"}[kind]
         if kind == "switch":
-            print(f"  {t:7.3f}s  {label}  第 {val} 页")
+            write(f"  {t:7.3f}s  {label}  第 {val} 页")
         else:
-            print(f"  {t:7.3f}s  {label}  {val}")
+            write(f"  {t:7.3f}s  {label}  {val}")
     if len(events) > limit:
-        print(f"  …… 后面还有 {len(events) - limit} 个动作")
+        write(f"  …… 后面还有 {len(events) - limit} 个动作")
     downs = sum(1 for _t, k, _v in events if k == "down")
     ups = sum(1 for _t, k, _v in events if k == "up")
     switches = sum(1 for _t, k, _v in events if k == "switch")
     line = f"\n下扫 {downs} 次，上扫 {ups} 次"
     if switches:
         line += f"，翻页 {switches} 次"
-    print(line)
+    write(line)
 
 
 def self_test():
@@ -1113,7 +1172,7 @@ def main(argv=None):
 
 
 def _main(argv):
-    ap = argparse.ArgumentParser(description="异环吉他自动弹奏（和弦 / 品格圆盘）")
+    ap = argparse.ArgumentParser(description="异环吉他自动弹奏（和弦 / 品格圆盘）", allow_abbrev=False)
     ap.add_argument("song", nargs="?", help="圆盘谱 .txt 或用于配和弦的 MIDI")
     ap.add_argument("--pattern", help="覆盖谱子里的 pattern，如 D-DU-UDU")
     ap.add_argument("--mode", choices=MODES, default=None,
@@ -1125,20 +1184,27 @@ def _main(argv):
     ap.add_argument("--switch-lead", type=float, default=0.45,
                     help="换页提前量：提前多少秒按 R/T，默认 0.45")
     ap.add_argument("--click-hold", type=float, default=0.02, help="鼠标按下保持秒数，默认 0.02")
-    ap.add_argument("--window", default=None, help="只在匹配的前台窗口演奏或校准，校准时同时记录客户区相对位置")
-    ap.add_argument("--ignore-focus", action="store_true", help="不检查前台窗口")
+    ap.add_argument("--window", default=None, help="前台窗口标题片段，实弹及测试必填，校准时可记录客户区相对位置")
+    ap.add_argument("--ignore-focus", action="store_true", help="关闭标题与窗口锁定，有误点或误发按键风险")
     ap.add_argument("--dry-run", action="store_true", help="只打印时间轴，不动鼠标")
     ap.add_argument("--loop", action="store_true", help="循环播放，F12 停止")
     ap.add_argument("--limit", type=float, default=0.0, help="只弹开头 N 秒")
     ap.add_argument("--calibrate", nargs="+", metavar="ARG",
                     help="校准：--calibrate 页码 [名称...]，默认使用当前模式的页码表")
-    ap.add_argument("--click-test", metavar="CHORD", help="测试：选中某个和弦并下扫一次")
+    ap.add_argument("--click-test", nargs="?", const="G", metavar="CHORD", help="选中某个和弦并下扫一次（默认 G）")
     ap.add_argument("--mapping", nargs="?", const="", metavar="PAGE", help="打印已校准的和弦坐标")
     ap.add_argument("--to-sheet", metavar="PATH",
-                    help="把 MIDI 自动配出的和弦保存成曲谱文本（也可只看不弹）")
+                    help="导出 MIDI 和弦谱到 .txt，默认不覆盖；仅导出请加 --dry-run")
+    ap.add_argument("--force", action="store_true", help="允许 --to-sheet 覆盖已有 .txt 文件")
     ap.add_argument("--self-test", action="store_true", help="跑内置逻辑自测")
     args = cli_common.parse_playback_args(ap, argv)
     is_midi = bool(args.song and args.song.lower().endswith((".mid", ".midi")))
+    if args.force and args.to_sheet is None:
+        raise ValueError("--force 只能与 --to-sheet 同用。")
+    if args.to_sheet is not None and not is_midi:
+        raise ValueError("--to-sheet 需要 .mid 或 .midi 输入文件。")
+    if args.pattern is not None:
+        validate_pattern(args.pattern)
     if args.page is not None and (args.mode or not args.song or is_midi):
         validate_page(args.page, args.mode or "chord")
 
@@ -1154,7 +1220,7 @@ def _main(argv):
         print_mapping(args.mapping or None, args.mode or "chord")
         return 0
 
-    if args.click_test:
+    if args.click_test is not None:
         mode = args.mode or "chord"
         page = validate_page(args.page or "1", mode, args.click_test)
         data = load_chords()
@@ -1165,17 +1231,17 @@ def _main(argv):
         if args.click_test not in coords:
             print(f"「{args.click_test}」不在这页的名字表里。已校准的名字：{', '.join(coords)}")
             return 1
-        print(f"3 秒后选中「{args.click_test}」并下扫一次（F12 停止）")
+        print(f"{args.countdown:g} 秒后选中「{args.click_test}」并下扫一次（F12 停止）")
         stop = threading.Event()
         pa.start_panic(stop)
         try:
-            if not cli_common.countdown(3, stop, _beep):
+            if not cli_common.countdown(args.countdown, stop, _beep):
                 return 0
             events = [(0, "move", args.click_test), (0.2, "down", args.click_test)]
-            target = pa.foreground_hwnd()
+            target, guard = cli_common.playback_target(args)
             sender = GuitarSender(coords, mode=mode, click_hold=args.click_hold, hover=args.hover)
             sender.bind_window(data, page, target)
-            sender.play_events(events, 1.0, stop, guard=pa._focus_guard(args, target))
+            sender.play_events(events, 1.0, stop, guard=guard)
             if stop.is_set():
                 return 0
         except RuntimeError as e:
@@ -1198,22 +1264,17 @@ def _main(argv):
             sheet, progression, text = midi_to_sheet(args.song, args.pattern or "D-DU-UDU")
             print("已从 MIDI 自动配和弦：" + "  ".join(progression[:32])
                   + ("  …" if len(progression) > 32 else ""))
-            if args.to_sheet:
-                if os.path.exists(args.to_sheet) and os.path.samefile(args.song, args.to_sheet):
-                    raise ValueError("不能覆盖原 MIDI 文件。")
-                pa.write_text_atomic(args.to_sheet, text)
-                print(f"和弦谱已保存：{args.to_sheet}")
         else:
             sheet = read_sheet(args.song, default_mode=args.mode or "chord")
     except Exception as e:
         print(f"读取谱子失败：{e}")
         return 1
-    if args.pattern:
+    if args.pattern is not None:
         sheet.pattern = args.pattern
     if args.page is not None:
         sheet.page = args.page
-    if args.mode:
-        sheet.mode = args.mode
+    if args.mode and sheet.mode != args.mode:
+        raise ValueError("曲谱模式与 --mode 不一致，请检查当前玩法。")
     if sheet.page is None:
         sheet.page = "1"
 
@@ -1221,12 +1282,14 @@ def _main(argv):
         result = build_events(sheet, args.hover, args.switch_lead, start_page=page,
                               speed=args.speed, click_hold=args.click_hold)
         if args.limit:
-            result = [e for e in result if e[0] <= args.limit] or result[:1]
+            result = [e for e in result if e[0] <= args.limit]
+            check_strums(result, args.speed)
         return result
 
     events = events_from(sheet.page)
-    if not events:
-        raise ValueError("当前曲谱没有可执行的动作。")
+    if args.to_sheet is not None:
+        save_chord_sheet(args.song, args.to_sheet, text, force=args.force)
+        print(f"和弦谱已保存：{args.to_sheet}")
     beats = sum(b for _n, b, _p in sheet.blocks)
     switches = sum(1 for _t, k, _v in events if k == "switch")
     extra = f"，含 {switches} 次翻页" if switches else ""
@@ -1250,14 +1313,13 @@ def _main(argv):
         print(f"先运行：python guitar_auto.py --calibrate {sheet.page} --mode {sheet.mode}")
         return 1
 
-    print(f"\n{args.countdown:.0f} 秒后开始，请把游戏窗口切到前台（F12 停止）")
+    print(f"\n{args.countdown:g} 秒后开始，请把游戏窗口切到前台（F12 停止）")
     stop = threading.Event()
     pa.start_panic(stop)
     try:
         if not cli_common.countdown(args.countdown, stop):
             return 0
-        target = pa.foreground_hwnd()
-        guard = pa._focus_guard(args, target)
+        target, guard = cli_common.playback_target(args)
         sender = GuitarSender(coords, click_hold=args.click_hold, page=sheet.page,
                               hover=args.hover, mode=sheet.mode)
         sender.bind_window(data, sheet.page, target)

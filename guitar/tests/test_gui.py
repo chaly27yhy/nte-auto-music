@@ -130,6 +130,58 @@ def check_songs(app, tmp, store):
     print("三种玩法试听、历史合并、品格过滤、页码、键位表和诊断 OK")
 
 
+def check_preview_boundaries(app, tmp, store):
+    select_mode(app, "chord")
+    sheet = ga.read_sheet(FRET)
+    app.path.set(FRET)
+    recent = pa.load_recent_scores(store)
+    with mock.patch.object(app, "_load_wheel_sheet", return_value=sheet), \
+            mock.patch.object(ga, "build_events", side_effect=AssertionError) as build:
+        app.preview()
+        assert "模式不一致" in log_text(app) and sheet.mode == "fret"
+        build.assert_not_called()
+        assert pa.load_recent_scores(store) == recent
+    select_mode(app, "keys")
+    app.path.set(PIANO)
+    app.speed.set(1e-308)
+    with mock.patch.object(gui.ui, "set_progress") as progress:
+        app.preview()
+        assert "演奏时长必须是" in log_text(app)
+        progress.assert_not_called()
+    app.speed.set(1)
+    app.hold.set(0.049)
+    with mock.patch.object(gui.threading, "Thread") as worker:
+        app.start()
+        assert "0.05" in gui.messagebox.showerror.call_args.args[1]
+        worker.assert_not_called()
+    app.hold.set(0.05)
+    user_song = tmp / "键位 曲谱.txt"
+    user_song.write_text("tempo 80\nC4:1", encoding="utf-8")
+    pa.record_recent_score(store, str(user_song))
+    pa.record_recent_score(store, PIANO)
+    with mock.patch.dict(os.environ, USERPROFILE=str(tmp)):
+        app.path.set("~/键位 曲谱.txt")
+        app.refresh_songs()
+        assert gui.song_path(app.path.get()) == str(user_song)
+        app.preview()
+        assert pa.load_recent_scores(store)[0] == str(user_song)
+        assert user_song.name in app.status.get()
+        app.countdown.set(0)
+        with mock.patch.object(gui.threading, "Thread") as worker:
+            app.start()
+            assert worker.call_args.kwargs["args"][0]["path"] == str(user_song)
+            app.stop()
+            app._finish()
+        select_mode(app, "chord")
+        src = tmp / "原始 曲谱.mid"
+        src.write_bytes(Path(MIDI).read_bytes())
+        app.path.set("~/原始 曲谱.mid")
+        with mock.patch.object(gui.filedialog, "asksaveasfilename", return_value="~/已导出.txt"):
+            app.export_sheet()
+        assert (tmp / "已导出.txt").read_text(encoding="utf-8") == ga.midi_to_sheet(src)[2]
+    print("模式冲突、时长溢出、按键下限及用户目录路径 OK")
+
+
 def check_export(app, tmp):
     output = tmp / "圆盘和弦谱.txt"
     with mock.patch.object(gui.filedialog, "asksaveasfilename", return_value=str(output)) as save:
@@ -300,6 +352,7 @@ def main():
             check_export(app, Path(tmp))
             check_calibration(app)
             check_player(app, store)
+            check_preview_boundaries(app, Path(tmp), store)
     finally:
         root.destroy()
     print("GUI smoke OK")

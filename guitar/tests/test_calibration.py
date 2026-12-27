@@ -58,13 +58,61 @@ class GeometryTests(unittest.TestCase):
         sender.bind_window(data, 1, 81)
         moved = (-200, 50, 2560, 1600)
         events = [(0, "move", "G"), (0.01, "down", "G"), (0.02, "up", "G")]
-        with mock.patch.object(ga, "client_rect", side_effect=[RECT, RECT, moved]), \
+        with mock.patch.object(ga, "client_rect", side_effect=[RECT, RECT, RECT, moved, moved]), \
                 mock.patch.object(ga, "set_cursor") as move, mock.patch.object(sender, "_click") as click, \
+                mock.patch.object(ga, "cursor_pos", side_effect=lambda: move.call_args.args), \
                 mock.patch.object(pa, "_sleep_until"):
             sender.play_events(events, 1, threading.Event())
         x, y = points[0]
         self.assertEqual(move.call_args_list, [mock.call(x, y), mock.call(x - 200, y + 50)])
         self.assertEqual(click.call_args_list, [mock.call("down"), mock.call("up")])
+
+    def test_cursor_drift_with_unchanged_window_blocks_click(self):
+        points = ga.estimate_wheel(RECT)
+        data = ga.with_calibration({"pages": {}}, "1", "chord", points, RECT)
+        x, y = points[0]
+        events = [(0, "move", "G"), (0.01, "down", "G"), (0.02, "up", "G")]
+        for positions, clicks, reason in (([(x + 3, y)], [], "光标偏移"),
+                                         ([(x - 2, y + 2), (x, y - 3)], [mock.call("down")], "光标偏移"),
+                                         ([OSError("无法获取位置")], [], "无法读取实际光标")):
+            sender = ga.GuitarSender({}, page=1)
+            sender.bind_window(data, 1, 81)
+            with self.subTest(positions=positions), mock.patch.object(ga, "client_rect", return_value=RECT), \
+                    mock.patch.object(ga, "set_cursor") as move, mock.patch.object(sender, "_click") as click, \
+                    mock.patch.object(ga, "cursor_pos", side_effect=positions) as cursor, \
+                    mock.patch.object(pa, "_sleep_until"), self.assertRaisesRegex(RuntimeError, reason):
+                sender.play_events(events, 1, threading.Event(), guard=mock.Mock())
+            move.assert_called_once_with(x, y)
+            self.assertEqual(cursor.call_count, len(positions))
+            self.assertEqual(click.call_args_list, clicks)
+
+    def test_absolute_cursor_drift_and_stop_during_read(self):
+        sender = ga.GuitarSender({"G": (10, 20)}, page=1)
+        stop = threading.Event()
+        events = [(0, "move", "G"), (0.01, "down", "G")]
+        with mock.patch.object(ga, "set_cursor"), mock.patch.object(sender, "_click") as click, \
+                mock.patch.object(ga, "cursor_pos", return_value=(20, 20)) as cursor, \
+                mock.patch.object(pa, "_sleep_until"):
+            with self.assertRaisesRegex(RuntimeError, "光标偏移"):
+                sender.play_events(events, 1, stop)
+            cursor.side_effect = lambda: stop.set() or (10, 20)
+            sender.play_events(events, 1, stop)
+            click.assert_not_called()
+
+    def test_custom_calibration_order_and_repeated_zero_slots(self):
+        points = ga.estimate_wheel(RECT)
+        with mock.patch.object(ga, "load_for_calibration", return_value={"pages": {}}) as load, \
+                mock.patch.object(ga, "save_chords") as save, mock.patch.object(ga, "_beep"), \
+                mock.patch.object(ga.time, "sleep"), mock.patch.object(ga, "cursor_pos", side_effect=points), \
+                mock.patch("builtins.print"):
+            for names in (list(reversed(ga.CHORD_PAGES["1"])), ["G"] * 6):
+                self.assertEqual(ga.main(["--calibrate", "1", *names]), 1)
+            load.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(ga.main(["--mode", "fret", "--calibrate", "5", *(["Zero"] * 6)]), 0)
+            entry = save.call_args.args[0]["pages"]["5"]
+            self.assertEqual(entry["names"], ["Zero"] * 6)
+            self.assertEqual(entry["pos"], points)
 
     def test_hexagon_clockwise_and_non_vertical_diameter(self):
         points = ga.hexagon_from_two_points((500, 100), (500, 500))

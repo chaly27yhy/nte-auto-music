@@ -14,11 +14,11 @@
 
 常用：
     python piano_auto.py song.mid --dry-run     # 只看时间轴，不按键
-    python piano_auto.py song.mid               # 真正开始弹（先切到游戏窗口）
+    python piano_auto.py song.mid --window 异环 # 倒计时结束前切到游戏窗口
     python piano_auto.py --mapping              # 打印键位表
-    python piano_auto.py --self-test            # 游戏里试一段音阶
+    python piano_auto.py --self-test --window 异环  # 倒计时后实弹音阶
     python piano_auto.py --probe 12             # 诊断：看游戏窗口的标题/进程/管理员状态
-    python piano_auto.py song.mid --post        # 兼容模式（窗口消息）
+    python piano_auto.py song.mid --post --window 异环  # 兼容模式（窗口消息）
     python gui.py                               # 图形界面（或双击 启动界面.bat）
 
 注意：F12 随时急停；游戏窗口需要在前台；本程序是模拟键盘输入（SendInput），
@@ -49,6 +49,7 @@ else:
     import cli_common
 
 checked_number = cli_common.checked_number
+MIN_HOLD = cli_common.MIN_HOLD
 
 
 def format_duration(seconds: float) -> str:
@@ -119,7 +120,7 @@ def record_recent_score(store_path: str, score_path: str, limit: int = 10) -> li
     return paths
 
 
-def write_text_atomic(path, text):
+def write_text_atomic(path, text, *, overwrite=True):
     """同目录写完并关闭临时文件后再替换目标，避免失败时截断已有内容。"""
     folder = os.path.dirname(os.path.abspath(path))
     tmp = tempfile.NamedTemporaryFile(
@@ -128,7 +129,13 @@ def write_text_atomic(path, text):
     try:
         with tmp:
             tmp.write(text)
-        os.replace(tmp.name, path)
+        if overwrite:
+            os.replace(tmp.name, path)
+        elif os.name == "nt":
+            # Windows rename 在目标已存在时失败，避免先判断再覆盖的竞态。
+            os.rename(tmp.name, path)
+        else:
+            os.link(tmp.name, path)
     finally:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
@@ -232,7 +239,9 @@ def thin_chords(timeline, max_notes):
 
 def _vlq(buf, i):
     val = 0
-    for _ in range(5):
+    for _ in range(4):
+        if not 0 <= i < len(buf):
+            raise ValueError("MIDI 数据截断（VLQ 未结束）")
         b = buf[i]
         i += 1
         val = (val << 7) | (b & 0x7F)
@@ -241,44 +250,64 @@ def _vlq(buf, i):
     raise ValueError("MIDI 数据损坏（VLQ 过长）")
 
 
+_META_LENGTHS = {0x00: 2, 0x20: 1, 0x21: 1, 0x2F: 0, 0x51: 3, 0x54: 5, 0x58: 4, 0x59: 2}
+
+
 def _track_events(buf):
     """把一条 MTrk 轨道解析成 (tick, kind, a, b, c) 事件流"""
     i = 0
     tick = 0
     running = 0
     n = len(buf)
+    if not n:
+        raise ValueError("MIDI 轨道为空。")
     out = []
     while i < n:
         delta, i = _vlq(buf, i)
         tick += delta
         if i >= n:
-            break
-        b = buf[i]
-        if b & 0x80:
-            running = b
+            raise ValueError("MIDI 事件截断：时间之后缺少事件。")
+        status = buf[i]
+        if status & 0x80:
             i += 1
-        status = running
+            # 只有通道消息能使用 running status，Meta 和 SysEx 会取消它。
+            running = status if status < 0xF0 else 0
+        elif running:
+            status = running
+        else:
+            raise ValueError("MIDI 事件缺少有效的状态字节（running status）。")
         if status == 0xFF:                 # meta
+            if i >= n or buf[i] & 0x80:
+                raise ValueError("MIDI Meta 事件类型缺失或无效。")
             mtype = buf[i]
             i += 1
             ln, i = _vlq(buf, i)
+            if ln > n - i:
+                raise ValueError("MIDI Meta 事件数据截断。")
+            if mtype in _META_LENGTHS and ln != _META_LENGTHS[mtype]:
+                raise ValueError(f"MIDI Meta 事件 0x{mtype:02X} 长度无效。")
+            if mtype == 0x2F and i != n:
+                raise ValueError("MIDI 轨道结束标记之后仍有数据。")
             out.append((tick, "meta", mtype, buf[i:i + ln], None))
             i += ln
             continue
         if status in (0xF0, 0xF7):         # sysex，跳过
             ln, i = _vlq(buf, i)
+            if ln > n - i:
+                raise ValueError("MIDI SysEx 事件数据截断。")
             i += ln
             continue
         hi = status & 0xF0
         ch = status & 0x0F
-        if hi in (0x80, 0x90, 0xA0, 0xB0, 0xE0):
-            data = buf[i:i + 2]
-            i += 2
-        elif hi in (0xC0, 0xD0):
-            data = buf[i:i + 1]
-            i += 1
-        else:
+        if hi == 0xF0:
             raise ValueError(f"未知 MIDI 状态字节 0x{status:02X}")
+        size = 1 if hi in (0xC0, 0xD0) else 2
+        if size > n - i:
+            raise ValueError(f"MIDI 通道事件 0x{status:02X} 数据截断。")
+        data = buf[i:i + size]
+        if any(b & 0x80 for b in data):
+            raise ValueError(f"MIDI 通道事件 0x{status:02X} 含无效数据字节。")
+        i += size
         out.append((tick, "chan", hi, ch, data))
     return out
 
@@ -311,38 +340,56 @@ def read_midi_ticks(path):
     """返回每拍 tick 数、速度事件和 (起始 tick, 结束 tick, 音高)，不拉长短音。"""
     with open(path, "rb") as src:
         data = src.read()
-    if len(data) < 14 or data[:4] != b"MThd":
-        raise ValueError("不是有效的 MIDI 文件")
-    _fmt, ntrk, division = struct.unpack(">HHH", data[8:14])
+    if len(data) < 8 or data[:4] != b"MThd":
+        raise ValueError("MIDI 文件头缺失或截断。")
+    header_len = struct.unpack(">I", data[4:8])[0]
+    if header_len < 6 or header_len > len(data) - 8:
+        raise ValueError("MIDI 文件头长度无效或数据截断。")
+    fmt, ntrk, division = struct.unpack(">HHH", data[8:14])
+    if fmt not in (0, 1):
+        raise ValueError(f"不支持 MIDI 格式 {fmt}，仅支持格式 0 和 1。")
+    if not ntrk or (fmt == 0 and ntrk != 1):
+        raise ValueError(f"MIDI 格式 {fmt} 声明的轨道数 {ntrk} 无效。")
     if division & 0x8000:
         raise ValueError("暂不支持 SMPTE 时间格式的 MIDI")
     if not division:
         raise ValueError("MIDI 每拍 tick 数必须大于 0。")
 
-    pos = 14
+    pos = 8 + header_len
     tracks = []
-    while pos + 8 <= len(data) and len(tracks) < ntrk:
+    while pos < len(data):
+        if len(data) - pos < 8:
+            raise ValueError("MIDI 数据块头截断。")
         chunk = data[pos:pos + 4]
         ln = struct.unpack(">I", data[pos + 4:pos + 8])[0]
         pos += 8
+        if ln > len(data) - pos:
+            raise ValueError(f"MIDI 数据块 {chunk!r} 截断，声明长度超过剩余字节数。")
         if chunk == b"MTrk":
             tracks.append(data[pos:pos + ln])
+        elif chunk == b"MThd":
+            raise ValueError("MIDI 文件头重复。")
         pos += ln
+    if len(tracks) != ntrk:
+        raise ValueError(f"MIDI 轨道数不符：声明 {ntrk}，实际 {len(tracks)}。")
 
     tempos = []
     notes = []
-    for buf in tracks:
-        events = _track_events(buf)
+    for index, buf in enumerate(tracks, 1):
+        try:
+            events = _track_events(buf)
+        except ValueError as exc:
+            raise ValueError(f"MIDI 第 {index} 轨：{exc}") from exc
         track_end = max((e[0] for e in events), default=0)
         pending = {}
         for tick, kind, a, b, _c in events:
             if kind == "meta":
-                if a == 0x51 and len(b) == 3:
+                if a == 0x51:
                     us = checked_number(int.from_bytes(b, "big"), "MIDI 每拍微秒数")
                     tempos.append((tick, us))
                 continue
             hi, ch, d = a, b, _c
-            if hi not in (0x80, 0x90) or len(d) < 2:
+            if hi not in (0x80, 0x90):
                 continue
             if ch == 9:                    # 打击乐通道不出声
                 continue
@@ -372,7 +419,7 @@ def read_midi(path):
     out = []
     for st, en, note in notes:
         s = to_sec(st)
-        e = max(to_sec(en), s + 0.05)
+        e = max(to_sec(en), s + MIN_HOLD)
         out.append((s, e - s, note))
     out.sort()
     return out
@@ -472,14 +519,14 @@ def build_actions(timeline, base, hold, sustain):
 
 def keyboard_actions(timeline, mapping, hold, sustain):
     """按物理键整理区间。同刻同音取最长时值，冲突优先较高的音，连击先松后按。"""
-    checked_number(hold, "按键时长")
+    cli_common.checked_hold(hold)
     intervals = {}
     for t, dur, midi in timeline:
         down = checked_number(t, "起音时间", allow_zero=True)
         checked_number(dur, "音符时长", allow_zero=True)
         letter, mod = mapping(midi)
-        length = min(max(dur, 0.05), 4.0) if sustain else hold
-        up = checked_number(down + max(length, 0.05), "松键时间")
+        length = min(max(dur, MIN_HOLD), 4.0) if sustain else hold
+        up = checked_number(down + length, "松键时间")
         if up <= down:
             raise ValueError("起音时间过大，无法计算松键时间。")
         notes = intervals.setdefault(letter, {})
@@ -762,16 +809,22 @@ def find_window(substr, *, exclude_pid=None):
     return 0
 
 
-def probe(seconds):
+def probe(seconds, *, write=print, stop_evt=None):
     """诊断：实时打印前台窗口的标题 / 进程 / 是否管理员，用来确认游戏窗口信息"""
     checked_number(seconds, "诊断时长", allow_zero=True)
+    if stop_evt is None:
+        stop_evt = threading.Event()
+    if stop_evt.is_set():
+        return
     me = os.getpid()
-    print(f"本程序 PID {me}，权限 = {privilege_label(is_elevated(me))}")
-    print(f"接下来 {seconds:.0f} 秒内请切到游戏窗口（打开钢琴界面），下面实时显示前台窗口：\n")
-    end = time.time() + seconds
+    write(f"本程序 PID {me}，权限 = {privilege_label(is_elevated(me))}")
+    write(f"接下来 {seconds:.0f} 秒内请切到游戏窗口（打开钢琴界面），下面实时显示前台窗口：\n")
+    end = time.perf_counter() + seconds
     last = None
     try:
-        while time.time() < end:
+        while time.perf_counter() < end:
+            if stop_evt.is_set():
+                return
             hwnd = foreground_hwnd()
             title = _win_title(hwnd)
             pid = window_pid(hwnd)
@@ -779,13 +832,14 @@ def probe(seconds):
             elev = is_elevated(pid)
             line = f"标题={title!r}  进程={exe}  pid={pid}  权限={privilege_label(elev)}"
             if line != last:
-                print(f"{time.strftime('%H:%M:%S')}  {line}")
+                write(f"{time.strftime('%H:%M:%S')}  {line}")
                 last = line
-            time.sleep(0.25)
+            if stop_evt.wait(min(0.25, max(0, end - time.perf_counter()))):
+                return
     except KeyboardInterrupt:
         pass
-    print("\n诊断结束。可用 --window 或界面中的窗口标题限定前台窗口。")
-    print("默认以普通权限运行。若游戏权限更高，Windows UIPI 可能阻止输入。"
+    write("\n诊断结束。可用 --window 或界面中的窗口标题限定前台窗口。")
+    write("默认以普通权限运行。若游戏权限更高，Windows UIPI 可能阻止输入。"
           "确认需要后可在界面选择「以管理员身份重启（UAC）」，重启后需手动开始。")
 
 
@@ -879,6 +933,12 @@ def scheduled_events(events, speed, stop_evt, guard=None, humanize=0.0, on_progr
 
 
 def play(actions, speed, humanize, stop_evt, sender, guard=None, loop=False, on_progress=None):
+    if loop:
+        # 循环必须能重复遍历，空迭代器或零时长动作不能进入忙循环。
+        if iter(actions) is actions:
+            actions = list(actions)
+        if actions:
+            checked_number(actions[-1][0] / checked_number(speed, "速度倍率"), "循环时长")
     active = {}
     current = None
 
@@ -917,10 +977,10 @@ def play(actions, speed, humanize, stop_evt, sender, guard=None, loop=False, on_
 # 七、命令行
 # ============================================================
 
-def print_mapping(base):
-    print(f"低音 1 = MIDI {base}（{midi_name(base)}），可用音域 {midi_name(base)} ~ {midi_name(base + 35)}")
-    print("（Shift = 升半音，Ctrl = 降半音；同一个键 + 修饰键 = 相邻半音）")
-    print(f"低音 1~7 = {midi_name(base)}~{midi_name(base + 11)}，"
+def print_mapping(base, *, write=print):
+    write(f"低音 1 = MIDI {base}（{midi_name(base)}），可用音域 {midi_name(base)} ~ {midi_name(base + 35)}")
+    write("（Shift = 升半音，Ctrl = 降半音；同一个键 + 修饰键 = 相邻半音）")
+    write(f"低音 1~7 = {midi_name(base)}~{midi_name(base + 11)}，"
           f"中音 = {midi_name(base + 12)}~{midi_name(base + 23)}，"
           f"高音 = {midi_name(base + 24)}~{midi_name(base + 35)}\n")
     for row in (0, 1, 2):
@@ -928,19 +988,19 @@ def print_mapping(base):
         for semi in range(12):
             mod, deg = SEMI_TABLE[semi]
             cells.append(f"{SEMI_LABEL[semi]}={MOD_PREFIX[mod]}{LETTERS[row][deg - 1]}")
-        print(f"{ROW_NAMES[row]}  " + "  ".join(cells))
+        write(f"{ROW_NAMES[row]}  " + "  ".join(cells))
 
 
-def show(timeline, base, limit=40):
+def show(timeline, base, limit=40, *, write=print):
     total = max(t + d for t, d, m in timeline)
-    print(f"\n时间轴（前 {min(limit, len(timeline))} 个，共 {len(timeline)} 个，总长 {total:.2f}s）")
+    write(f"\n时间轴（前 {min(limit, len(timeline))} 个，共 {len(timeline)} 个，总长 {total:.2f}s）")
     for t, d, m in timeline[:limit]:
         f = fit_range(m, base)
         letter, mod = key_for(f, base)
         tag = "" if f == m else "  (八度折叠)"
-        print(f"  {t:8.3f}s  {midi_name(f):<4} 时长{d:5.2f}s → {MOD_PREFIX[mod]}{letter}{tag}")
+        write(f"  {t:8.3f}s  {midi_name(f):<4} 时长{d:5.2f}s → {MOD_PREFIX[mod]}{letter}{tag}")
     if len(timeline) > limit:
-        print(f"  …… 后面还有 {len(timeline) - limit} 个音符")
+        write(f"  …… 后面还有 {len(timeline) - limit} 个音符")
 
 
 def run_self_test(args):
@@ -955,7 +1015,8 @@ def run_self_test(args):
             notes.append((t, 0.3, args.base + row * 12 + NATURAL_SEMI[deg]))
             t += 0.45
     actions = build_actions(notes, args.base, 0.10, False)
-    print("试音阶：低音→高音再回来，每个音 0.45s。请把游戏窗口切到前台。")
+    print(f"试音阶：{args.countdown:g} 秒后从低音弹到高音再回来，每个音 0.45s。"
+          "请把游戏窗口切到前台（F12 停止）。")
     return play_keyboard_cli(args, actions)
 
 
@@ -971,21 +1032,6 @@ def _make_sender(args, hwnd=None, sender_class=None):
     return sender_class(scancode=not args.no_scancode)
 
 
-def _focus_guard(args, hwnd=None):
-    if not args.window or args.ignore_focus:
-        return None
-    target = foreground_hwnd() if hwnd is None else hwnd
-
-    def guard():
-        if not target or foreground_hwnd() != target:
-            raise RuntimeError("前台窗口已切换，演奏已停止。")
-        title = _win_title(target)
-        if args.window.casefold() not in title.casefold():
-            raise RuntimeError(f"前台窗口变成了「{title}」，已停止演奏。")
-
-    return guard
-
-
 def play_keyboard_cli(args, actions, *, speed=1.0, humanize=0.0, loop=False, sender_class=None):
     """钢琴、吉他键位和单键测试共用倒计时、急停监听和松键流程。"""
     stop = threading.Event()
@@ -994,10 +1040,7 @@ def play_keyboard_cli(args, actions, *, speed=1.0, humanize=0.0, loop=False, sen
     try:
         if not cli_common.countdown(args.countdown, stop):
             return 0
-        target = foreground_hwnd() if args.window and not args.ignore_focus else None
-        guard = _focus_guard(args, target)
-        if guard:
-            guard()
+        target, guard = cli_common.playback_target(args)
         sender = _make_sender(args, hwnd=target, sender_class=sender_class)
         play(actions, speed, humanize, stop, sender, guard=guard, loop=loop)
     except KeyboardInterrupt:
@@ -1016,6 +1059,7 @@ def play_keyboard_cli(args, actions, *, speed=1.0, humanize=0.0, loop=False, sen
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="游戏内自动弹奏：MIDI / 简谱 -> 模拟键盘",
+        allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -1027,13 +1071,13 @@ def parse_args(argv=None):
                    help="同一时刻最多保留 N 个音（只留最高的，0=不限；伴奏太厚时用）")
     p.add_argument("--melody", action="store_true", help="只弹旋律（= --max-notes 1）")
     p.add_argument("--speed", type=float, default=1.0, help="整体速度倍率，默认 1.0")
-    p.add_argument("--hold", type=float, default=0.08, help="每个键按住多久（秒），默认 0.08")
+    p.add_argument("--hold", type=float, default=0.08, help="按键时长（秒），默认 0.08，最短 0.05")
     p.add_argument("--sustain", action="store_true", help="按音符实际时长按住（适合长音）")
     p.add_argument("--humanize", type=float, default=0.0, help="节奏随机抖动（秒），如 0.01")
     p.add_argument("--transpose", type=int, default=0, help="整体移调半音数")
-    p.add_argument("--countdown", type=float, default=3.0, help="开始前倒计时秒数")
-    p.add_argument("--window", default=None, help="窗口标题包含这个子串时才弹/只弹它")
-    p.add_argument("--ignore-focus", action="store_true", help="不检查前台窗口")
+    p.add_argument("--countdown", type=float, default=3.0, help="实弹及试音阶前的倒计时，默认 3 秒")
+    p.add_argument("--window", default=None, help="前台窗口标题片段，实弹及试音阶必填")
+    p.add_argument("--ignore-focus", action="store_true", help="关闭标题与窗口锁定，有误发按键风险")
     p.add_argument("--dry-run", action="store_true", help="只打印时间轴，不按键")
     p.add_argument("--mapping", action="store_true", help="打印键位表")
     p.add_argument("--self-test", action="store_true", help="实际发送按键试音阶，不能与 --dry-run 同用")
@@ -1063,13 +1107,12 @@ def main(argv=None):
         return 0
 
     if args.self_test:
-        args.countdown = 0
         return run_self_test(args)
 
     if not args.song:
         print("用法：python piano_auto.py <song.mid | song.txt> [选项]")
         print("试键位：python piano_auto.py --mapping")
-        print("试声音：python piano_auto.py --self-test")
+        print('试声音：python piano_auto.py --self-test --window "异环"')
         return 2
 
     try:
@@ -1120,7 +1163,7 @@ def main(argv=None):
         print(f"\n按键动作 {len(actions)} 个。预览模式未发送按键。")
         return 0
 
-    print(f"\n{args.countdown:.0f} 秒后开始，请马上把游戏窗口切到前台（F12 停止）")
+    print(f"\n{args.countdown:g} 秒后开始，请马上把游戏窗口切到前台（F12 停止）")
     return play_keyboard_cli(args, actions, speed=args.speed, humanize=args.humanize, loop=args.loop)
 
 

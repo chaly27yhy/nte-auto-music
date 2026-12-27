@@ -33,7 +33,7 @@ a = Analysis(
     [str(ROOT / "launcher.py")],
     pathex=[str(ROOT), str(ROOT / "piano"), str(ROOT / "guitar")],
     hiddenimports=["piano.gui", "guitar.gui", "piano_auto", "gui_common", "cli_common",
-                   "guitar_auto", "guitar_keys", "tkinter", "tkinter.ttk"],
+                   "guitar_auto", "guitar_keys", "wheel_calibration", "tkinter", "tkinter.ttk"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(

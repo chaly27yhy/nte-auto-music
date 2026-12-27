@@ -125,15 +125,12 @@ def t_switch_exec():
         def _click(self, direction):
             calls["click"].append(direction)
 
-    old_set = ga.set_cursor
-    ga.set_cursor = lambda x, y: calls["move"].append((x, y))
-    try:
+    with mock.patch.object(ga, "set_cursor", side_effect=lambda x, y: calls["move"].append((x, y))), \
+            mock.patch.object(ga, "cursor_pos", return_value=(11, 22)):
         s = Fake({"G": (11, 22)}, page="1")
         ev = [(0.00, "switch", "2"), (0.01, "move", "G"),
               (0.02, "down", "G"), (0.03, "up", "G"), (0.04, "switch", "1")]
         s.play_events(ev, 1.0, threading.Event())
-    finally:
-        ga.set_cursor = old_set
     assert calls["tap"] == ["T", "R"], calls
     assert calls["move"] == [(11, 22)], calls
     assert calls["click"] == ["down", "up"], calls
@@ -176,6 +173,7 @@ def t_progress():
         now[0] = max(now[0], target)
 
     with mock.patch.object(ga, "set_cursor") as move, mock.patch.object(sender, "_click") as click, \
+            mock.patch.object(ga, "cursor_pos", return_value=(11, 22)), \
             mock.patch.object(ga.pa.time, "perf_counter", side_effect=lambda: now[0]), \
             mock.patch.object(ga.pa, "_sleep_until", side_effect=advance):
         sender.play_events(events, 2, threading.Event(), on_progress=lambda t, end: frames.append((t, end)))
