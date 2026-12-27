@@ -133,8 +133,34 @@ def t_switch_exec():
         s.play_events(ev, 1.0, threading.Event())
     assert calls["tap"] == ["T", "R"], calls
     assert calls["move"] == [(11, 22)], calls
-    assert calls["click"] == ["down", "up"], calls
+    assert calls["click"] == ["up", "down", "up"], calls
     assert s.page == 1, s.page
+
+    # 6 扇区圆盘：左键点扇区静默选区 -> 移回内圈中心再扫弦
+    pts = ga.estimate_wheel((0, 0, 2560, 1600))
+    center = tuple(ga.wheel_center(pts))
+    coords = dict(zip(ga.CHORD_PAGES["1"], pts))
+    trace = []
+    pos = [None]
+
+    class WheelFake(ga.GuitarSender):
+        def _click(self, direction):
+            trace.append(("click", direction, pos[0]))
+
+    def do_move(x, y):
+        pos[0] = (x, y)
+        trace.append(("move", (x, y)))
+
+    with mock.patch.object(ga, "set_cursor", side_effect=do_move), \
+            mock.patch.object(ga, "cursor_pos", side_effect=lambda: pos[0]), \
+            mock.patch.object(ga.pa, "_sleep_until"):
+        WheelFake(coords, page="1").play_events(
+            [(0, "move", "Am"), (0.05, "down", "Am"), (0.1, "up", "Am")], 1.0, threading.Event())
+    am = tuple(coords["Am"])
+    assert trace == [
+        ("move", am), ("click", "up", am), ("move", center),
+        ("click", "down", center), ("click", "up", center),
+    ], trace
 
 
 def t_mouse_packets():
@@ -156,9 +182,10 @@ def t_mouse_packets():
                            1, threading.Event(), on_progress=lambda *_: None)
         u.SetCursorPos.assert_not_called()
     move = ga.MOUSEEVENTF_MOVE | ga.MOUSEEVENTF_ABSOLUTE | ga.MOUSEEVENTF_VIRTUALDESK
-    assert packets == [(0xFFFF, 0xFFFF, move), (0, 0, ga.MOUSEEVENTF_RIGHTDOWN),
-                       (0, 0, ga.MOUSEEVENTF_RIGHTUP), (0, 0, ga.MOUSEEVENTF_LEFTDOWN),
-                       (0, 0, ga.MOUSEEVENTF_LEFTUP)], packets
+    assert packets == [(0xFFFF, 0xFFFF, move),
+                       (0, 0, ga.MOUSEEVENTF_LEFTDOWN), (0, 0, ga.MOUSEEVENTF_LEFTUP),
+                       (0, 0, ga.MOUSEEVENTF_RIGHTDOWN), (0, 0, ga.MOUSEEVENTF_RIGHTUP),
+                       (0, 0, ga.MOUSEEVENTF_LEFTDOWN), (0, 0, ga.MOUSEEVENTF_LEFTUP)], packets
     print("鼠标坐标和扫弦输入结构离线验证 OK")
 
 
@@ -178,11 +205,11 @@ def t_progress():
             mock.patch.object(ga.pa, "_sleep_until", side_effect=advance):
         sender.play_events(events, 2, threading.Event(), on_progress=lambda t, end: frames.append((t, end)))
         move.assert_called_once_with(11, 22)
-        assert click.call_args_list == [mock.call("down"), mock.call("up")]
+        assert click.call_args_list == [mock.call("up"), mock.call("down"), mock.call("up")]
         assert frames[0] == (0, 0.5) and frames[-1] == (0.5, 0.5), frames
         assert len(frames) > 2 and frames == sorted(frames) and all(end == 0.5 for _, end in frames)
         sender.play_events(events, 2, threading.Event(), on_progress=mock.Mock(side_effect=RuntimeError))
-        assert click.call_count == 4
+        assert click.call_count == 6
         frames.clear()
         sender.play_events([], 1, threading.Event(), on_progress=lambda t, end: frames.append((t, end)))
         assert frames and set(frames) == {(0, 0)}
@@ -195,7 +222,7 @@ def t_progress():
                 stop.set()
 
         sender.play_events(events, 2, stop, on_progress=cancel)
-        assert click.call_count == 4 and 0 < frames[-1][0] < 0.5, frames
+        assert click.call_count == 7 and 0 < frames[-1][0] < 0.5, frames
     print("圆盘进度、速度缩放、异常回调及停止 OK")
 
 

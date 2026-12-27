@@ -187,12 +187,12 @@ class WheelTests(unittest.TestCase):
                 mock.patch.object(pa, "_sleep_until", side_effect=advance), \
                 mock.patch.object(ga, "set_cursor", side_effect=late_move), \
                 mock.patch.object(ga, "cursor_pos", return_value=(10, 20)), \
-                mock.patch.object(sender, "_click", side_effect=lambda _: clicks.append(now[0])):
+                mock.patch.object(sender, "_click", side_effect=lambda d: clicks.append((d, now[0]))):
             for _ in range(2):
                 sender.play_events([(0, "move", "G"), (0.05, "down", "G")], 2, stop)
         self.assertTrue(stop.is_set())
-        self.assertEqual(len(clicks), 1)
-        self.assertAlmostEqual(clicks[0] - moves[0], 0.12)
+        self.assertEqual([d for d, _ in clicks], ["up", "down", "up"])
+        self.assertAlmostEqual(clicks[1][1] - moves[0], 0.12)
 
     def test_invalid_cli_page_does_not_reach_input(self):
         song = str(HERE.parent / "songs" / "example.txt")

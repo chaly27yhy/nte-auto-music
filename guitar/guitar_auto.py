@@ -2,8 +2,8 @@
 """《异环》吉他自动弹奏（鼠标选和弦/品格 + 扫弦）。
 
 圆盘操作：
-  - 把鼠标移到右侧圆盘的某个和弦扇区上，即选中该和弦；
-  - 鼠标左键 = 上扫音，鼠标右键 = 下扫音；
+  - 左键点击右侧圆盘的某个和弦/品格扇区，静默选中该和弦（不会发声；仅悬停或右键不会换和弦）；
+  - 鼠标移回圆盘内圈琴弦区后：左键 = 上扫音，右键 = 下扫音；
   - R / T 翻页，V 换音色（清音/失真），Z 切模式（和弦 / 品格）。
 
 本模块支持两种圆盘模式，钢琴键模式见 guitar_keys.py。
@@ -255,8 +255,8 @@ def virtual_desktop():
 def set_cursor(x, y):
     """把鼠标挪到屏幕坐标 (x, y)。
 
-    优先用 SendInput 绝对移动：这样游戏收到的是真正的鼠标输入事件，
-    悬停高亮才会跟着变；被系统忽略时退回 SetCursorPos。
+    优先用 SendInput 绝对移动：这样游戏收到的是真正的鼠标输入事件；
+    被系统忽略时退回 SetCursorPos。
     """
     x, y = int(x), int(y)
     vx, vy, vw, vh = virtual_desktop()
@@ -611,9 +611,18 @@ def estimate_wheel(rect):
     if not rect or min(rect[2:]) <= 0:
         raise ValueError("无法读取游戏客户区，请恢复游戏窗口并核对标题。")
     left, top, w, h = rect
-    points = _hexagon(left + 0.7105 * w, top + 0.434 * h, 0, -0.171 * h)
+    points = _hexagon(left + 0.6928 * w, top + 0.4441 * h, 0, -0.1706 * h)
     relative_positions(points, rect)  # 拒绝最小化、过窄等无效客户区
     return points
+
+
+def wheel_center(points):
+    """由圆盘扇区坐标求内圈扫弦中心；仅单点时回退该点。"""
+    unique = list(dict.fromkeys(tuple(xy) for xy in points if xy))
+    if not unique:
+        return None
+    return [round(sum(x for x, _ in unique) / len(unique)),
+            round(sum(y for _, y in unique) / len(unique))]
 
 
 def relative_positions(points, rect):
@@ -1034,6 +1043,26 @@ class GuitarSender:
             self._tap(key)
             self.page += 1 if steps > 0 else -1
 
+    def _verify_cursor(self, expected, action="扫弦"):
+        try:
+            x, y = cursor_pos()
+        except OSError as exc:
+            raise RuntimeError(f"无法读取实际光标位置，已停止{action}，未点击。") from exc
+        if abs(x - expected[0]) > CURSOR_TOLERANCE or abs(y - expected[1]) > CURSOR_TOLERANCE:
+            raise RuntimeError(f"光标偏移超过 {CURSOR_TOLERANCE} 像素：目标 {tuple(expected)}，"
+                               f"实际 ({x}, {y})，已停止{action}，未点击。")
+
+    def _strum_position(self, fallback):
+        if self._window:
+            data, page, hwnd, _warn = self._window
+            rect = self._last_rect if self._last_rect is not False else client_rect(hwnd)
+            slots = wheel_slots(data, page, rect)
+            center = wheel_center(slots or ())
+            if center:
+                return center
+        center = wheel_center(self.coords.values())
+        return center or list(fallback)
+
     def play_events(self, events, speed, stop_evt, guard=None, on_progress=None):
         self._stop = stop_evt
         hover_until = None
@@ -1045,20 +1074,37 @@ class GuitarSender:
                 if not pos:
                     raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
                 set_cursor(*pos)
-                selected = pos
+                if stop_evt.is_set():
+                    return
+                if guard:
+                    guard()
+                    if stop_evt.is_set():
+                        return
+                self._verify_cursor(pos, "选区")
+                if stop_evt.is_set():
+                    return
+                # 《异环》圆盘仅在左键点击扇区时静默切换和弦（悬停或右键均不会切换，也不会发声）。
+                self._click("up")
+                if stop_evt.is_set():
+                    return
+                strum = self._strum_position(pos)
+                if list(strum) != list(pos):
+                    set_cursor(*strum)
+                selected = list(strum)
                 hover_until = time.perf_counter() + self.hover
             elif kind == "switch":
                 self._switch_to(val, stop_evt, guard)
             elif kind in ("down", "up"):
-                # 同一和弦可能扫很多次。两次扫弦之间移动了窗口也要跟随。
+                # 同一和弦可能扫很多次。两次扫弦之间移动了窗口也要跟随到内圈中心。
                 pos = self._position(val)
                 if not pos:
                     raise RuntimeError(f"「{val}」没有校准坐标，请先校准圆盘。")
-                if self._window and pos != selected:
-                    set_cursor(*pos)
-                    selected = pos
+                strum = self._strum_position(pos)
+                if self._window and list(strum) != selected:
+                    set_cursor(*strum)
+                    selected = list(strum)
                     hover_until = time.perf_counter() + self.hover
-                # 系统翻页或移动可能比预定时间更慢。确保光标实际到达后仍有悬停时间。
+                # 系统翻页或移动可能比预定时间更慢。确保光标实际到达后仍有等待时间。
                 if hover_until is not None:
                     pa._sleep_until(hover_until, stop_evt)
                     hover_until = None
@@ -1068,16 +1114,12 @@ class GuitarSender:
                         guard()
                         if stop_evt.is_set():
                             return
-                    if self._window and self._position(val) != pos:
-                        raise RuntimeError("悬停时游戏窗口已移动，已停止扫弦。")
-                # 悬停期间或同一扇区两次扫弦之间，用户或游戏都可能挪走光标。
-                try:
-                    x, y = cursor_pos()
-                except OSError as exc:
-                    raise RuntimeError("无法读取实际光标位置，已停止扫弦，未点击。") from exc
-                if abs(x - pos[0]) > CURSOR_TOLERANCE or abs(y - pos[1]) > CURSOR_TOLERANCE:
-                    raise RuntimeError(f"光标偏移超过 {CURSOR_TOLERANCE} 像素：目标 {tuple(pos)}，"
-                                       f"实际 ({x}, {y})，已停止扫弦，未点击。")
+                    if self._window:
+                        new_pos = self._position(val)
+                        if not new_pos or self._strum_position(new_pos) != strum:
+                            raise RuntimeError("悬停时游戏窗口已移动，已停止扫弦。")
+                # 等待期间或同一扇区两次扫弦之间，用户或游戏都可能挪走光标。
+                self._verify_cursor(strum, "扫弦")
                 if stop_evt.is_set():
                     return
                 self._click(kind)
@@ -1180,7 +1222,7 @@ def _main(argv):
     ap.add_argument("--page", help="游戏当前页，决定起始翻页次数。谱内每个名称仍须属于所声明的页。")
     ap.add_argument("--speed", type=float, default=1.0, help="整体速度倍率")
     ap.add_argument("--countdown", type=float, default=3.0, help="开始前倒计时秒数")
-    ap.add_argument("--hover", type=float, default=0.05, help="换和弦后等悬停生效的秒数，默认 0.05")
+    ap.add_argument("--hover", type=float, default=0.05, help="换和弦点击选区并移回内圈后等待生效的秒数，默认 0.05")
     ap.add_argument("--switch-lead", type=float, default=0.45,
                     help="换页提前量：提前多少秒按 R/T，默认 0.45")
     ap.add_argument("--click-hold", type=float, default=0.02, help="鼠标按下保持秒数，默认 0.02")

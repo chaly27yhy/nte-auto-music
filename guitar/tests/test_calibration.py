@@ -64,17 +64,23 @@ class GeometryTests(unittest.TestCase):
                 mock.patch.object(pa, "_sleep_until"):
             sender.play_events(events, 1, threading.Event())
         x, y = points[0]
-        self.assertEqual(move.call_args_list, [mock.call(x, y), mock.call(x - 200, y + 50)])
-        self.assertEqual(click.call_args_list, [mock.call("down"), mock.call("up")])
+        cx, cy = ga.wheel_center(points)
+        self.assertEqual(move.call_args_list, [mock.call(x, y), mock.call(cx, cy),
+                                               mock.call(cx - 200, cy + 50)])
+        self.assertEqual(click.call_args_list, [mock.call("up"), mock.call("down"), mock.call("up")])
 
     def test_cursor_drift_with_unchanged_window_blocks_click(self):
         points = ga.estimate_wheel(RECT)
         data = ga.with_calibration({"pages": {}}, "1", "chord", points, RECT)
         x, y = points[0]
+        cx, cy = ga.wheel_center(points)
         events = [(0, "move", "G"), (0.01, "down", "G"), (0.02, "up", "G")]
-        for positions, clicks, reason in (([(x + 3, y)], [], "光标偏移"),
-                                         ([(x - 2, y + 2), (x, y - 3)], [mock.call("down")], "光标偏移"),
-                                         ([OSError("无法获取位置")], [], "无法读取实际光标")):
+        for positions, clicks, expected_moves, reason in (
+                ([(x + 3, y)], [], [mock.call(x, y)], "光标偏移"),
+                ([(x, y), (cx - 2, cy + 2), (cx, cy - 3)],
+                 [mock.call("up"), mock.call("down")],
+                 [mock.call(x, y), mock.call(cx, cy)], "光标偏移"),
+                ([OSError("无法获取位置")], [], [mock.call(x, y)], "无法读取实际光标")):
             sender = ga.GuitarSender({}, page=1)
             sender.bind_window(data, 1, 81)
             with self.subTest(positions=positions), mock.patch.object(ga, "client_rect", return_value=RECT), \
@@ -82,7 +88,7 @@ class GeometryTests(unittest.TestCase):
                     mock.patch.object(ga, "cursor_pos", side_effect=positions) as cursor, \
                     mock.patch.object(pa, "_sleep_until"), self.assertRaisesRegex(RuntimeError, reason):
                 sender.play_events(events, 1, threading.Event(), guard=mock.Mock())
-            move.assert_called_once_with(x, y)
+            self.assertEqual(move.call_args_list, expected_moves)
             self.assertEqual(cursor.call_count, len(positions))
             self.assertEqual(click.call_args_list, clicks)
 
@@ -128,11 +134,12 @@ class GeometryTests(unittest.TestCase):
 
     def test_estimate_matches_proportions_and_reference(self):
         points = ga.estimate_wheel(RECT)
-        self.assertEqual(points[0], [1819, 421])
-        self.assertEqual(points[3], [1819, 968])
+        self.assertEqual(points[0], [1774, 438])
+        self.assertEqual(points[3], [1774, 984])
+        self.assertEqual(ga.wheel_center(points), [1774, 711])
         sample = json.loads(Path(ga.HERE, "chords.example.json").read_text(encoding="utf-8"))
         for actual, expected in zip(points, sample["pages"]["1"]["pos"]):
-            self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 25)
+            self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 5)
         shifted = ga.estimate_wheel((-2560, -60, 2560, 1600))
         self.assertEqual(shifted, [[x - 2560, y - 60] for x, y in points])
         for invalid in (None, (0, 0, 0, 800), (0, 0, 100, 2000)):

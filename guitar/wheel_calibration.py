@@ -140,7 +140,7 @@ class CalibrationPanel(ttk.LabelFrame):
         self.draft = ga.with_calibration(data, self.page, self.mode, points, rect)
         kind = "随窗口移动" if rect else "绝对坐标"
         self.hint.set(f"6 点待保存  ·  {kind}")
-        self.app.log(f"{label}完成（{kind}）。请先验证，确认六格都高亮后再保存。")
+        self.app.log(f"{label}完成（{kind}）。请先验证光标是否依次落在 6 个扇区中心，再保存。")
         self.app.log("  ".join(f"{name} ({x}, {y})" for name, (x, y) in zip(ga.WHEEL_ORDER, points)))
         self.app.status.set("校准草稿未写入文件。请点「验证圆盘（仅悬停）」并切回游戏。")
         self.refresh()
@@ -305,8 +305,8 @@ class CalibrationPanel(ttk.LabelFrame):
                 self.app.status.set(f"{seconds} 秒后验证圆盘，请切回游戏。仅移动鼠标，不会扫弦。")
             return
         if self.index == 6:
-            self._end("悬停验证已结束。若 6 个扇区都依次高亮，请保存校准。" if self.draft
-                      else "悬停验证已结束。若有偏差，可单独重录对应扇区。")
+            self._end("位置验证已结束。若鼠标依次落在 6 个扇区中心，请保存校准（仅移动光标，不会变粉也不会扫弦）。" if self.draft
+                      else "位置验证已结束。若有偏差，可单独重录对应扇区。")
             return
         hwnd = self._check_window()
         if self.index == 0:
@@ -318,7 +318,7 @@ class CalibrationPanel(ttk.LabelFrame):
         ga.set_cursor(x, y)
         name = ga.WHEEL_ORDER[self.index]
         self.index += 1
-        self.overlay.show(f"悬停验证  {self.index} / 6    ·    {name}", "不点击、不扫弦   ·   F12 / Esc 取消")
+        self.overlay.show(f"悬停验证  {self.index} / 6    ·    {name}", "看光标是否落在扇区中心 · 不点击不扫弦 · F12 / Esc 取消")
         self.next_move = time.perf_counter() + 0.4
 
     def _tick(self):
