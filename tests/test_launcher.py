@@ -627,8 +627,8 @@ class LauncherTests(unittest.TestCase):
                 [sys.executable, str(ROOT / "launcher.py"), "--self-check"],
                 cwd=tmp, env=env, capture_output=True, encoding="utf-8", timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(launcher.VERSION, "1.0.2")
-            self.assertEqual(result.stdout.strip(), f"[OK] {launcher.TITLE} v1.0.2 离线自检通过")
+            self.assertEqual(launcher.VERSION, "1.1.0")
+            self.assertEqual(result.stdout.strip(), f"[OK] {launcher.TITLE} v1.1.0 离线自检通过")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(tmp).iterdir()), [])
 

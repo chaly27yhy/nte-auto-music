@@ -1,6 +1,8 @@
 # 《异环》钢琴与吉他自动弹奏工具箱
 
-在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.0.2** 支持 Windows x64，便携版解压即用，无需安装 Python。
+在 Windows 上打开一份 MIDI 或文本曲谱，先看音符、按键和时间轴，再决定是否在《异环》中演奏。**v1.1.0** 支持 Windows x64，便携版解压即用，无需安装 Python。
+
+**v1.1.0 主要更新**：统一 9 个 `.bat` 为 UTF-8 无 BOM 并完整转发全部参数（不再截断 `--dry-run` / `--window`）；命令行实弹与测试默认要求 `--window`、钢琴 `--self-test` 尊重倒计时；圆盘点击前重读光标位置（偏离超 2 像素停止）；拒绝纯休止或无扫弦动作循环；只读安装目录独立隔离校准文件；MIDI 解析严格校验头长、格式与截断边界；移除 GUI 多线程 `redirect_stdout`，钢琴界面改用队列轮询并统一 `enable_tk_scaling` 与 `0.05s` 按键时长下限；`--to-sheet` 强制 `.txt` 并默认拒覆写（新增 `--force`）；CI Actions 固定 commit SHA。
 
 **[下载 Windows 便携版 ZIP](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/NTE-Auto-Music-win64.zip)** · [下载 SHA256SUMS.txt](https://github.com/chaly27yhy/nte-auto-music/releases/latest/download/SHA256SUMS.txt) · [所有版本](https://github.com/chaly27yhy/nte-auto-music/releases)
 

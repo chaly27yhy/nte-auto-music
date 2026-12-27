@@ -13,7 +13,7 @@ NAME = "NTE-Auto-Music"
 # 复用启动器中的版本和中文标题，Windows 文件属性与界面保持一致。
 launcher = run_path(str(ROOT / "launcher.py"))
 version = launcher["VERSION"]
-numbers = tuple(map(int, version.split("."))) + (0,)
+numbers = (tuple(map(int, version.split("."))) + (0, 0, 0, 0))[:4]
 details = vi.VSVersionInfo(
     ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers),
     kids=[

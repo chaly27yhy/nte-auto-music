@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 TITLE = "《异环》钢琴与吉他自动弹奏工具箱"
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 
 
 def parse_args(argv=None):
